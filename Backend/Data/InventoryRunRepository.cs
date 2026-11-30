@@ -15,7 +15,8 @@ public sealed record InventoryBatchExportRow(
     string ItemName, string EnsCode, string AccountCode, string Mol,
     string StorageLocation, string Unit,
     int ExpectedQuantity, int ActualQuantity, string Status, string Comment,
-    string UserFullName, string Department, DateTime CompletedAt);
+    string UserFullName, string Department, DateTime CompletedAt,
+    long InventoryRunId, int? PhotoIndex);
 
 /// <summary>
 /// Слой доступа к таблицам инвентаризаций:
@@ -553,7 +554,14 @@ public class InventoryRunRepository
                    COALESCE(NULLIF(BTRIM(result.comment), ''), NULLIF(BTRIM(run.report_note), ''), ''),
                    COALESCE(userRow.full_name, 'Общий терминал'),
                    COALESCE(userRow.department, ''),
-                   run.completed_at
+                   run.completed_at,
+                   run.id,
+                   (
+                       SELECT MIN(photo.attachment_index)
+                       FROM inventory_run_attachments photo
+                       WHERE photo.inventory_run_id = run.id
+                         AND photo.attachment_type = 'photo'
+                   )
             FROM inventory_runs run
             JOIN inventory_run_items result ON result.inventory_run_id = run.id
             JOIN boxes box ON box.id = run.box_id
@@ -574,7 +582,8 @@ public class InventoryRunRepository
                 reader.GetString(4), reader.GetString(5), reader.GetString(6), reader.GetString(7),
                 reader.GetString(8), reader.GetString(9), reader.GetInt32(10), reader.GetInt32(11),
                 reader.GetString(12), reader.GetString(13), reader.GetString(14), reader.GetString(15),
-                reader.GetDateTime(16)));
+                reader.GetDateTime(16), reader.GetInt64(17),
+                reader.IsDBNull(18) ? null : reader.GetInt32(18)));
         }
         return rows;
     }

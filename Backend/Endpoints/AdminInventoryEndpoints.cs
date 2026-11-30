@@ -351,14 +351,15 @@ public static class AdminInventoryEndpoints
         .Produces(200).Produces(404);
 
         endpoints.MapGet("/api/admin/inventory/batches/{batchId:long}/excel", async (
-            long batchId, InventoryRunRepository runRepo, InventoryImportService imports) =>
+            long batchId, HttpContext context, InventoryRunRepository runRepo, InventoryImportService imports) =>
         {
             var rows = await runRepo.GetBatchExportRowsAsync(batchId);
             if (rows.Count == 0)
                 return Results.NotFound(new { message = "Для этой общей проверки пока нет результатов" });
 
             var source = await imports.GetSourceWorkbookAsync(batchId);
-            byte[] workbook = InventoryBatchExcelWriter.Create(rows, source?.workbook);
+            string serverBaseUrl = $"{context.Request.Scheme}://{context.Request.Host}{context.Request.PathBase}";
+            byte[] workbook = InventoryBatchExcelWriter.Create(rows, source?.workbook, serverBaseUrl);
             string fileName = source is null
                 ? $"inventory-batch-{batchId}.xlsx"
                 : $"Опись-{Path.GetFileNameWithoutExtension(source.Value.fileName)}-результат.xlsx";

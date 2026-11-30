@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
 using ArInventory.Local;
 using ArInventory.Network;
 using Siccity.GLTFUtility;
@@ -19,12 +21,21 @@ public sealed class BoxModelsCardController : MonoBehaviour
     [Header("Размер тестовых фигур в локальных единицах Canvas")]
     [SerializeField, Min(10f)] private float primitiveSize = 54f;
     [SerializeField, Min(40f)] private float itemSpacing = 142f;
+    [Header("Загрузка моделей")]
+    [SerializeField, Min(5f)] private float modelImportTimeoutSeconds = 45f;
 
     private readonly List<GameObject> generatedObjects = new();
     private string qrCode;
     private InventoryBoxResponse loadedBox;
     private LocalCabinetProfile localBox;
     private int previewCount;
+    private int importGeneration;
+    private Coroutine importTimeoutRoutine;
+    private BoxModelGestureController gestureController;
+
+    private static readonly Regex ExternalGlbUri = new(
+        "\\\"uri\\\"\\s*:\\s*\\\"(?!data:)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     private void Start()
     {
@@ -33,6 +44,12 @@ public sealed class BoxModelsCardController : MonoBehaviour
             Debug.LogError("[Модели коробки] В префабе не назначена область modelRoot.");
             return;
         }
+
+        gestureController = GetComponent<BoxModelGestureController>();
+        if (gestureController == null)
+            gestureController = gameObject.AddComponent<BoxModelGestureController>();
+        gestureController.Initialize(transform);
+        gestureController.LockStateChanged += OnModelLockStateChanged;
 
         if (closeButton != null)
             closeButton.onClick.AddListener(Close);
@@ -63,45 +80,52 @@ public sealed class BoxModelsCardController : MonoBehaviour
         loadedBox = box;
         if (box.modelAvailable)
         {
-            SetTitle($"3D-модель · {box.title}");
+            SetTitle($"Загружаем 3D-модель · {box.title}");
             InventoryApiClient.GetBoxModel(this, qrCode, bytes => ImportModel(bytes), error =>
             {
                 Debug.LogWarning("[Модели коробки] Не удалось загрузить GLB: " + error);
-                LocalBoxModel localModel = localBox != null && LocalDatabase.Instance != null
-                    ? LocalDatabase.Instance.GetBoxModel(localBox.id)
-                    : null;
-                if (localModel != null && localModel.model_data != null && localModel.model_data.Length > 0)
-                {
-                    SetTitle($"Загружаем локальную 3D-модель · {box.title}");
-                    ImportModel(localModel.model_data);
-                }
-                else
-                {
-                    CreatePrimitivePreview(box);
-                }
+                if (!TryLoadCachedModel())
+                    CreatePrimitivePreview(box, "Не удалось получить GLB; показаны тестовые фигуры.");
             });
             return;
         }
 
-        CreatePrimitivePreview(box);
+        if (!TryLoadCachedModel())
+            CreatePrimitivePreview(box);
     }
 
-    private void ImportModel(byte[] data)
+    private void ImportModel(byte[] data, bool isCachedModel = false)
     {
-        if (data == null || data.Length < 12)
+        if (!TryValidateGlb(data, out string validationError))
         {
-            SetTitle("GLB-файл пустой или повреждён");
+            HandleModelImportFailure(validationError, isCachedModel);
             return;
         }
+
+        int currentGeneration = ++importGeneration;
+        if (importTimeoutRoutine != null)
+            StopCoroutine(importTimeoutRoutine);
+        importTimeoutRoutine = StartCoroutine(WatchModelImport(currentGeneration, isCachedModel));
 
         try
         {
             Importer.ImportGLBAsync(data, new ImportSettings(), (model, animations) =>
             {
+                if (currentGeneration != importGeneration)
+                {
+                    if (model != null) Destroy(model);
+                    return;
+                }
+
+                if (importTimeoutRoutine != null)
+                {
+                    StopCoroutine(importTimeoutRoutine);
+                    importTimeoutRoutine = null;
+                }
+
                 if (model == null)
                 {
-                    if (loadedBox != null) CreatePrimitivePreview(loadedBox);
-                    else SetTitle("Не удалось прочитать GLB-модель");
+                    HandleModelImportFailure("Импортёр не смог прочитать GLB-модель.", isCachedModel);
                     return;
                 }
 
@@ -109,20 +133,125 @@ public sealed class BoxModelsCardController : MonoBehaviour
                 model.transform.SetParent(modelRoot, false);
                 model.transform.localPosition = Vector3.zero;
                 model.transform.localRotation = Quaternion.identity;
-                NormalizeModel(model);
+                if (!NormalizeModel(model))
+                {
+                    Destroy(model);
+                    HandleModelImportFailure("В GLB нет видимой геометрии.", isCachedModel);
+                    return;
+                }
+
                 generatedObjects.Add(model);
-                SetTitle("3D-модель загружена");
+                SetTitle("Модель готова · перетащите карточку, двумя пальцами измените масштаб");
+                Debug.Log("[Модели коробки] GLB загружена. Перетаскивайте карточку пальцем или мышью; масштабируйте двумя пальцами или колесом мыши; используйте кнопку «Закрепить».");
             });
         }
         catch (Exception error)
         {
             Debug.LogWarning("[Модели коробки] Ошибка чтения GLB: " + error.Message);
-            if (loadedBox != null) CreatePrimitivePreview(loadedBox);
-            else SetTitle("Не удалось прочитать GLB-модель");
+            if (importTimeoutRoutine != null)
+            {
+                StopCoroutine(importTimeoutRoutine);
+                importTimeoutRoutine = null;
+            }
+            HandleModelImportFailure("Ошибка чтения GLB: " + error.Message, isCachedModel);
         }
     }
 
-    private void CreatePrimitivePreview(InventoryBoxResponse box)
+    private System.Collections.IEnumerator WatchModelImport(int generation, bool isCachedModel)
+    {
+        yield return new WaitForSecondsRealtime(modelImportTimeoutSeconds);
+        if (generation != importGeneration) yield break;
+
+        importGeneration++;
+        importTimeoutRoutine = null;
+        HandleModelImportFailure("Импорт GLB превысил лимит ожидания.", isCachedModel);
+    }
+
+    private void HandleModelImportFailure(string reason, bool isCachedModel)
+    {
+        Debug.LogWarning("[Модели коробки] " + reason);
+        if (!isCachedModel && TryLoadCachedModel())
+            return;
+
+        if (loadedBox != null)
+            CreatePrimitivePreview(loadedBox, reason + " Показаны тестовые фигуры.");
+        else
+            SetTitle("Не удалось загрузить модель: " + reason);
+    }
+
+    private bool TryLoadCachedModel()
+    {
+        if (localBox == null || LocalDatabase.Instance == null)
+            return false;
+
+        LocalBoxModel cached = LocalDatabase.Instance.GetBoxModel(localBox.id);
+        if (cached?.model_data == null || cached.model_data.Length == 0)
+            return false;
+
+        SetTitle($"Загружаем локальную 3D-модель · {localBox.title}");
+        ImportModel(cached.model_data, isCachedModel: true);
+        return true;
+    }
+
+    /// <summary>Проверяет заголовок GLB и внешние ссылки, которые нельзя скачать одним файлом.</summary>
+    private static bool TryValidateGlb(byte[] data, out string error)
+    {
+        error = string.Empty;
+        if (data == null || data.Length < 20)
+        {
+            error = "Файл короче заголовка GLB или пустой.";
+            return false;
+        }
+
+        if (Encoding.ASCII.GetString(data, 0, 4) != "glTF")
+        {
+            error = "Файл не имеет заголовка GLB. Экспортируйте модель в бинарный формат .glb.";
+            return false;
+        }
+
+        uint version = BitConverter.ToUInt32(data, 4);
+        uint declaredLength = BitConverter.ToUInt32(data, 8);
+        uint jsonLength = BitConverter.ToUInt32(data, 12);
+        if (version != 2 || declaredLength != data.Length || jsonLength == 0 || jsonLength > data.Length - 20)
+        {
+            error = "Заголовок GLB повреждён или версия формата не поддерживается.";
+            return false;
+        }
+
+        if (Encoding.ASCII.GetString(data, 16, 4) != "JSON")
+        {
+            error = "В GLB отсутствует обязательный JSON-блок.";
+            return false;
+        }
+
+        try
+        {
+            string json = Encoding.UTF8.GetString(data, 20, (int)jsonLength);
+            if (!json.TrimStart().StartsWith("{", StringComparison.Ordinal) ||
+                !json.TrimEnd().EndsWith("}", StringComparison.Ordinal))
+            {
+                error = "Описание GLB-модели повреждено.";
+                return false;
+            }
+
+            // Не декодируем всё содержимое GLB в JObject: встроенная base64-текстура
+            // может занимать десятки мегабайт и заметно увеличить расход памяти на телефоне.
+            if (ExternalGlbUri.IsMatch(json))
+            {
+                error = "GLB ссылается на внешние файлы. Встройте текстуры и данные в один .glb-файл.";
+                return false;
+            }
+        }
+        catch (Exception exception)
+        {
+            error = "Не удалось проверить структуру GLB: " + exception.Message;
+            return false;
+        }
+
+        return true;
+    }
+
+    private void CreatePrimitivePreview(InventoryBoxResponse box, string statusMessage = null)
     {
         ClearGeneratedObjects();
         InventoryBoxItem[] items = box.items ?? Array.Empty<InventoryBoxItem>();
@@ -144,7 +273,9 @@ public sealed class BoxModelsCardController : MonoBehaviour
             if (total >= maxDisplayed) break;
         }
 
-        SetTitle($"Тестовые 3D-фигуры · {box.title}");
+        SetTitle(string.IsNullOrWhiteSpace(statusMessage)
+            ? $"Тестовые 3D-фигуры · {box.title}"
+            : statusMessage);
     }
 
     private void CreatePrimitive(InventoryBoxItem item, int index)
@@ -173,8 +304,6 @@ public sealed class BoxModelsCardController : MonoBehaviour
         float y = ((rows - 1) * .5f - row) * itemSpacing;
         model.transform.localPosition = new Vector3(x, y, 24f);
 
-        var collider = model.GetComponent<Collider>();
-        if (collider != null) Destroy(collider);
         Renderer renderer = model.GetComponent<Renderer>();
         if (renderer != null && renderer.material != null)
             renderer.material.color = ColorFor(item.modelType);
@@ -190,18 +319,26 @@ public sealed class BoxModelsCardController : MonoBehaviour
         _ => new Color(.35f, .62f, 1f)
     };
 
-    private void NormalizeModel(GameObject model)
+    private bool NormalizeModel(GameObject model)
     {
         Renderer[] renderers = model.GetComponentsInChildren<Renderer>(true);
-        if (renderers.Length == 0) return;
+        if (renderers.Length == 0) return false;
         Bounds bounds = renderers[0].bounds;
         for (int index = 1; index < renderers.Length; index++)
             bounds.Encapsulate(renderers[index].bounds);
 
         float largest = Mathf.Max(bounds.size.x, bounds.size.y, bounds.size.z);
-        if (largest > .001f)
-            model.transform.localScale *= .34f / largest;
+        if (largest <= .001f || float.IsNaN(largest) || float.IsInfinity(largest))
+            return false;
+
+        model.transform.localScale *= .34f / largest;
+        // После масштабирования границы меняются, поэтому центрируем по новым значениям.
+        renderers = model.GetComponentsInChildren<Renderer>(true);
+        bounds = renderers[0].bounds;
+        for (int index = 1; index < renderers.Length; index++)
+            bounds.Encapsulate(renderers[index].bounds);
         model.transform.position += modelRoot.position - bounds.center;
+        return true;
     }
 
     private void OnLoadFailed(string error)
@@ -232,16 +369,15 @@ public sealed class BoxModelsCardController : MonoBehaviour
             }).ToArray()
         };
 
-        LocalBoxModel cachedModel = LocalDatabase.Instance.GetBoxModel(localBox.id);
-        if (cachedModel != null && cachedModel.model_data != null && cachedModel.model_data.Length > 0)
-        {
-            SetTitle($"Загружаем локальную 3D-модель · {localBox.title}");
-            ImportModel(cachedModel.model_data);
-        }
-        else
-        {
+        if (!TryLoadCachedModel())
             CreatePrimitivePreview(loadedBox);
-        }
+    }
+
+    private void OnModelLockStateChanged(string modelName, bool isLocked)
+    {
+        SetTitle(isLocked
+            ? $"Карточка с моделью закреплена: {modelName}"
+            : $"Карточка с моделью снова доступна: {modelName}");
     }
 
     private void SetTitle(string value)
@@ -260,6 +396,11 @@ public sealed class BoxModelsCardController : MonoBehaviour
 
     private void OnDestroy()
     {
+        importGeneration++;
+        if (importTimeoutRoutine != null)
+            StopCoroutine(importTimeoutRoutine);
+        if (gestureController != null)
+            gestureController.LockStateChanged -= OnModelLockStateChanged;
         if (closeButton != null) closeButton.onClick.RemoveListener(Close);
         ClearGeneratedObjects();
     }

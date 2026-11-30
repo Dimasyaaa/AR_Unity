@@ -11,7 +11,10 @@ namespace Backend.Services;
 public static class InventoryBatchExcelWriter
 {
     private const string TemplateResourceName = "Backend.InventoryOpisTemplate.xlsx";
+    private const string Sheet2RelationshipsPath = "xl/worksheets/_rels/sheet2.xml.rels";
     private const string SpreadsheetNamespace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    private const string PackageRelationshipsNamespace = "http://schemas.openxmlformats.org/package/2006/relationships";
+    private const string OfficeRelationshipsNamespace = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     private const int FirstItemRow = 11;
     private const int LastTemplateItemRow = 118;
     private const int TemplateItemRowCount = LastTemplateItemRow - FirstItemRow + 1;
@@ -19,12 +22,17 @@ public static class InventoryBatchExcelWriter
     private const int ExcelMaximumRow = 1_048_576;
 
     private static readonly XNamespace SheetNamespace = SpreadsheetNamespace;
+    private static readonly XNamespace PackageRelationships = PackageRelationshipsNamespace;
+    private static readonly XNamespace OfficeRelationships = OfficeRelationshipsNamespace;
     private static readonly Regex CellReferencePattern = new(@"(?<column>\$?[A-Z]{1,3})(?<row>\$?\d+)", RegexOptions.Compiled);
     private static readonly Regex RangeReferencePattern = new(
         @"\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?", RegexOptions.Compiled);
 
-    /// <summary>Заполняет два листа исходной описи, не меняя их макет и оформление.</summary>
-    public static byte[] Create(IReadOnlyList<InventoryBatchExportRow> rows, byte[]? workbookTemplate = null)
+    private sealed record SheetHyperlink(string CellReference, string RelationshipId);
+
+    /// <summary>Заполняет два листа исходной описи и добавляет ссылки на фотофиксацию.</summary>
+    public static byte[] Create(IReadOnlyList<InventoryBatchExportRow> rows, byte[]? workbookTemplate,
+        string serverBaseUrl)
     {
         if (rows.Count == 0)
             throw new ArgumentException("Нельзя сформировать опись без строк инвентаризации.", nameof(rows));
@@ -36,7 +44,18 @@ public static class InventoryBatchExcelWriter
         using Stream template = OpenTemplate(workbookTemplate);
         using var sourceArchive = new ZipArchive(template, ZipArchiveMode.Read, leaveOpen: true);
         List<string> sharedStrings = ReadSharedStrings(sourceArchive);
+        Dictionary<string, string> photoTargets = BuildPhotoTargets(rows, serverBaseUrl);
+        XDocument? sheet2Relationships = null;
+        List<SheetHyperlink> sheetHyperlinks = new();
+
+        if (photoTargets.Count > 0)
+        {
+            sheet2Relationships = ReadWorksheetRelationships(sourceArchive);
+            sheetHyperlinks = AddPhotoRelationships(sheet2Relationships, photoTargets);
+        }
+
         using var output = new MemoryStream();
+        bool wroteSheet2Relationships = false;
         using (var resultArchive = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
         {
             foreach (ZipArchiveEntry entry in sourceArchive.Entries)
@@ -54,13 +73,28 @@ public static class InventoryBatchExcelWriter
                 else if (entry.FullName == "xl/worksheets/sheet2.xml")
                 {
                     XDocument sheet = XDocument.Load(source, LoadOptions.PreserveWhitespace);
-                    FillCountSheet(sheet, rows, inventoryDate, molNames);
+                    FillCountSheet(sheet, rows, inventoryDate, molNames, photoTargets);
+                    AddSheetHyperlinks(sheet, sheetHyperlinks);
                     sheet.Save(target, SaveOptions.DisableFormatting);
+                }
+                else if (entry.FullName == Sheet2RelationshipsPath && sheet2Relationships is not null)
+                {
+                    sheet2Relationships.Save(target, SaveOptions.DisableFormatting);
+                    wroteSheet2Relationships = true;
                 }
                 else
                 {
                     source.CopyTo(target);
                 }
+            }
+
+            // Некоторые загруженные книги не содержат отдельного файла связей второго листа.
+            if (sheet2Relationships is not null && sheetHyperlinks.Count > 0 && !wroteSheet2Relationships)
+            {
+                ZipArchiveEntry relationshipsEntry = resultArchive.CreateEntry(
+                    Sheet2RelationshipsPath, CompressionLevel.Optimal);
+                using Stream relationshipsStream = relationshipsEntry.Open();
+                sheet2Relationships.Save(relationshipsStream, SaveOptions.DisableFormatting);
             }
         }
 
@@ -106,9 +140,9 @@ public static class InventoryBatchExcelWriter
             SetText(sheet, "G25", molNames[0]);
     }
 
-    /// <summary>Заполняет реквизиты и десять столбцов бланка подсчёта.</summary>
+    /// <summary>Заполняет реквизиты и одиннадцать столбцов бланка подсчёта.</summary>
     private static void FillCountSheet(XDocument sheet, IReadOnlyList<InventoryBatchExportRow> rows,
-        DateTime date, IReadOnlyList<string> molNames)
+        DateTime date, IReadOnlyList<string> molNames, IReadOnlyDictionary<string, string> photoTargets)
     {
         SetNumber(sheet, "D7", ToExcelDate(date));
 
@@ -129,7 +163,17 @@ public static class InventoryBatchExcelWriter
             SetText(sheet, $"H{rowNumber}", row.Unit);
             SetNumber(sheet, $"I{rowNumber}", row.ActualQuantity);
             SetText(sheet, $"J{rowNumber}", row.Comment);
+
+            string photoCell = $"K{rowNumber}";
+            SetText(sheet, photoCell,
+                photoTargets.ContainsKey(photoCell) ? "Открыть фото" : "Нет фото",
+                $"J{rowNumber}");
         }
+
+        // Расширяем форму отдельным столбцом, не меняя исходный файл-шаблон.
+        SetText(sheet, "K9", "Фотофиксация", "J9");
+        SetNumber(sheet, "K10", 11, "J10");
+        EnsurePhotoColumn(sheet);
 
         // В нижней строке бланка оставляем имя МОЛ; подпись и должность сотрудник заполнит сам.
         if (molNames.Count == 1)
@@ -245,8 +289,12 @@ public static class InventoryBatchExcelWriter
     }
 
     private static void SetText(XDocument sheet, string reference, string? value)
+        => SetText(sheet, reference, value, null);
+
+    /// <summary>Записывает текст и при необходимости копирует оформление соседней ячейки.</summary>
+    private static void SetText(XDocument sheet, string reference, string? value, string? styleSource)
     {
-        XElement cell = FindCell(sheet, reference);
+        XElement cell = FindOrCreateCell(sheet, reference, styleSource);
         cell.SetAttributeValue("t", "inlineStr");
         cell.RemoveNodes();
         cell.Add(new XElement(SheetNamespace + "is",
@@ -254,23 +302,213 @@ public static class InventoryBatchExcelWriter
     }
 
     private static void SetNumber(XDocument sheet, string reference, int value) =>
-        SetNumber(sheet, reference, value.ToString(CultureInfo.InvariantCulture));
+        SetNumber(sheet, reference, value.ToString(CultureInfo.InvariantCulture), null);
+
+    private static void SetNumber(XDocument sheet, string reference, int value, string? styleSource) =>
+        SetNumber(sheet, reference, value.ToString(CultureInfo.InvariantCulture), styleSource);
 
     private static void SetNumber(XDocument sheet, string reference, double value) =>
-        SetNumber(sheet, reference, value.ToString("R", CultureInfo.InvariantCulture));
+        SetNumber(sheet, reference, value.ToString("R", CultureInfo.InvariantCulture), null);
 
-    private static void SetNumber(XDocument sheet, string reference, string value)
+    private static void SetNumber(XDocument sheet, string reference, string value, string? styleSource)
     {
-        XElement cell = FindCell(sheet, reference);
+        XElement cell = FindOrCreateCell(sheet, reference, styleSource);
         cell.Attribute("t")?.Remove();
         cell.RemoveNodes();
         cell.Add(new XElement(SheetNamespace + "v", value));
+    }
+
+    /// <summary>Создаёт абсолютные ссылки на первые фотографии каждой проверки QR-кода.</summary>
+    private static Dictionary<string, string> BuildPhotoTargets(
+        IReadOnlyList<InventoryBatchExportRow> rows, string serverBaseUrl)
+    {
+        var targets = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (!rows.Any(row => row.PhotoIndex is >= 0))
+            return targets;
+
+        if (!Uri.TryCreate(serverBaseUrl.TrimEnd('/') + "/", UriKind.Absolute, out Uri? baseUri))
+            throw new ArgumentException("Не удалось определить адрес сервера для ссылок на фото.", nameof(serverBaseUrl));
+
+        for (int index = 0; index < rows.Count; index++)
+        {
+            InventoryBatchExportRow row = rows[index];
+            if (row.PhotoIndex is not int photoIndex || photoIndex < 0)
+                continue;
+
+            string relativePath = $"api/admin/inventory/runs/{row.InventoryRunId}/media/photo/{photoIndex}";
+            targets[$"K{FirstItemRow + index}"] = new Uri(baseUri, relativePath).AbsoluteUri;
+        }
+
+        return targets;
+    }
+
+    /// <summary>Добавляет в книгу внешние отношения, на которые будут ссылаться ячейки фото.</summary>
+    private static List<SheetHyperlink> AddPhotoRelationships(
+        XDocument relationshipsDocument, IReadOnlyDictionary<string, string> photoTargets)
+    {
+        XElement root = relationshipsDocument.Root
+            ?? throw new InvalidDataException("Файл связей листа Excel не содержит корневого элемента.");
+        XNamespace relationshipNamespace = root.Name.Namespace;
+
+        int nextId = root.Elements(relationshipNamespace + "Relationship")
+            .Select(relationship => (string?)relationship.Attribute("Id"))
+            .Select(id => id is not null && id.StartsWith("rId", StringComparison.Ordinal) &&
+                          int.TryParse(id.AsSpan(3), NumberStyles.None, CultureInfo.InvariantCulture, out int value)
+                ? value
+                : 0)
+            .DefaultIfEmpty(0)
+            .Max();
+
+        var hyperlinks = new List<SheetHyperlink>(photoTargets.Count);
+        foreach ((string cellReference, string url) in photoTargets)
+        {
+            string relationshipId;
+            do
+            {
+                relationshipId = $"rId{++nextId}";
+            }
+            while (root.Elements(relationshipNamespace + "Relationship")
+                .Any(relationship => (string?)relationship.Attribute("Id") == relationshipId));
+
+            root.Add(new XElement(relationshipNamespace + "Relationship",
+                new XAttribute("Id", relationshipId),
+                new XAttribute("Type", OfficeRelationshipsNamespace + "/hyperlink"),
+                new XAttribute("Target", url),
+                new XAttribute("TargetMode", "External")));
+            hyperlinks.Add(new SheetHyperlink(cellReference, relationshipId));
+        }
+
+        return hyperlinks;
+    }
+
+    /// <summary>Связывает ячейки столбца «Фотофиксация» с URL, сохранёнными в отношениях листа.</summary>
+    private static void AddSheetHyperlinks(XDocument sheet, IReadOnlyList<SheetHyperlink> hyperlinks)
+    {
+        XElement root = sheet.Root
+            ?? throw new InvalidDataException("Лист Excel не содержит корневого элемента.");
+        XElement? existing = root.Element(SheetNamespace + "hyperlinks");
+        if (existing is not null)
+        {
+            foreach (XElement oldLink in existing.Elements(SheetNamespace + "hyperlink")
+                         .Where(link => ((string?)link.Attribute("ref"))?.StartsWith("K", StringComparison.Ordinal) == true)
+                         .ToList())
+                oldLink.Remove();
+
+            if (!existing.Elements().Any())
+            {
+                existing.Remove();
+                existing = null;
+            }
+        }
+
+        if (hyperlinks.Count == 0)
+            return;
+
+        XElement linkContainer = existing ?? new XElement(SheetNamespace + "hyperlinks");
+        foreach (SheetHyperlink hyperlink in hyperlinks)
+        {
+            linkContainer.Add(new XElement(SheetNamespace + "hyperlink",
+                new XAttribute("ref", hyperlink.CellReference),
+                new XAttribute(OfficeRelationships + "id", hyperlink.RelationshipId)));
+        }
+
+        if (existing is not null)
+            return;
+
+        XElement? pageMargins = root.Element(SheetNamespace + "pageMargins");
+        if (pageMargins is not null)
+            pageMargins.AddBeforeSelf(linkContainer);
+        else
+            root.Add(linkContainer);
+    }
+
+    /// <summary>Добавляет столбец K в размер листа и задаёт для него читаемую ширину.</summary>
+    private static void EnsurePhotoColumn(XDocument sheet)
+    {
+        XElement root = sheet.Root
+            ?? throw new InvalidDataException("Лист Excel не содержит корневого элемента.");
+        XElement? columns = root.Element(SheetNamespace + "cols");
+        if (columns is null)
+        {
+            columns = new XElement(SheetNamespace + "cols");
+            XElement? sheetData = root.Element(SheetNamespace + "sheetData");
+            if (sheetData is null)
+                throw new InvalidDataException("В шаблоне не найден блок строк листа.");
+            sheetData.AddBeforeSelf(columns);
+        }
+
+        XElement? photoColumn = columns.Elements(SheetNamespace + "col")
+            .FirstOrDefault(column => (string?)column.Attribute("min") == "11");
+        if (photoColumn is null)
+        {
+            photoColumn = new XElement(SheetNamespace + "col",
+                new XAttribute("min", "11"), new XAttribute("max", "11"));
+            XElement? nextColumn = columns.Elements(SheetNamespace + "col")
+                .FirstOrDefault(column => int.TryParse((string?)column.Attribute("min"), out int min) && min > 11);
+            if (nextColumn is null)
+                columns.Add(photoColumn);
+            else
+                nextColumn.AddBeforeSelf(photoColumn);
+        }
+
+        photoColumn.SetAttributeValue("width", "20");
+        photoColumn.SetAttributeValue("customWidth", "1");
+
+        foreach (XElement row in root.Element(SheetNamespace + "sheetData")?.Elements(SheetNamespace + "row")
+                     ?? Enumerable.Empty<XElement>())
+            row.SetAttributeValue("spans", "1:11");
+
+        XElement? dimension = root.Element(SheetNamespace + "dimension");
+        XElement? sheetDataRoot = root.Element(SheetNamespace + "sheetData");
+        int lastRow = sheetDataRoot?.Elements(SheetNamespace + "row")
+            .Select(GetRowNumber).DefaultIfEmpty(FirstItemRow).Max() ?? FirstItemRow;
+        dimension?.SetAttributeValue("ref", $"A1:K{lastRow}");
+    }
+
+    /// <summary>Читает текущие связи листа или создаёт пустой документ для новых ссылок.</summary>
+    private static XDocument ReadWorksheetRelationships(ZipArchive archive)
+    {
+        ZipArchiveEntry? entry = archive.GetEntry(Sheet2RelationshipsPath);
+        if (entry is null)
+            return new XDocument(new XElement(PackageRelationships + "Relationships"));
+
+        using Stream stream = entry.Open();
+        return XDocument.Load(stream, LoadOptions.PreserveWhitespace);
     }
 
     private static XElement FindCell(XDocument sheet, string reference) =>
         sheet.Root?.Descendants(SheetNamespace + "c")
             .FirstOrDefault(cell => (string?)cell.Attribute("r") == reference)
         ?? throw new InvalidDataException($"В шаблоне не найдена ячейка {reference}.");
+
+    /// <summary>Возвращает ячейку или создаёт её рядом с существующими, копируя заданный стиль.</summary>
+    private static XElement FindOrCreateCell(XDocument sheet, string reference, string? styleSource)
+    {
+        XElement? existing = sheet.Root?.Descendants(SheetNamespace + "c")
+            .FirstOrDefault(cell => (string?)cell.Attribute("r") == reference);
+        if (existing is not null)
+            return existing;
+
+        XElement root = sheet.Root
+            ?? throw new InvalidDataException("Лист Excel не содержит корневого элемента.");
+        XElement sheetData = root.Element(SheetNamespace + "sheetData")
+            ?? throw new InvalidDataException("В шаблоне не найден блок строк листа.");
+        int rowNumber = GetCellRow(reference);
+        XElement row = sheetData.Elements(SheetNamespace + "row")
+            .FirstOrDefault(item => GetRowNumber(item) == rowNumber)
+            ?? throw new InvalidDataException($"В шаблоне не найдена строка {rowNumber}.");
+
+        var cell = new XElement(SheetNamespace + "c", new XAttribute("r", reference));
+        if (!string.IsNullOrWhiteSpace(styleSource))
+        {
+            XAttribute? style = FindCell(sheet, styleSource).Attribute("s");
+            if (style is not null)
+                cell.SetAttributeValue("s", style.Value);
+        }
+
+        row.Add(cell);
+        return cell;
+    }
 
     private static double ToExcelDate(DateTime date) =>
         (date.Date - new DateTime(1899, 12, 30)).TotalDays;
