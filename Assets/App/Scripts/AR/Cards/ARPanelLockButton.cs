@@ -13,6 +13,8 @@ public sealed class ARPanelLockButton : MonoBehaviour
     private BoxModelGestureController modelGestureController;
     private TextMeshProUGUI label;
     private bool locked;
+    internal bool CanLock =>
+        GetComponentInParent<BoxModelGestureController>() != null || GetComponentInParent<XRGrabInteractable>() != null;
 
     private void Awake()
     {
@@ -23,7 +25,9 @@ public sealed class ARPanelLockButton : MonoBehaviour
         RefreshLabel();
     }
 
-    public void ToggleLock()
+    public void ToggleLock() => SetLocked(!locked);
+
+    internal void SetLocked(bool value)
     {
         // Для карточки GLB переключаем жесты корневого объекта.
         if (modelGestureController == null)
@@ -31,7 +35,7 @@ public sealed class ARPanelLockButton : MonoBehaviour
 
         if (modelGestureController != null)
         {
-            locked = !locked;
+            locked = value;
             modelGestureController.SetCardLocked(locked);
             RefreshLabel();
             return;
@@ -39,13 +43,14 @@ public sealed class ARPanelLockButton : MonoBehaviour
 
         // На остальных карточках блокируем штатный XR-захват.
         if (grab == null) grab = GetComponentInParent<XRGrabInteractable>();
-        locked = !locked;
+        locked = value;
         if (grab != null) grab.enabled = !locked;
         RefreshLabel();
     }
 
     private void RefreshLabel()
     {
-        if (label != null) label.text = locked ? "Переместить" : "Закрепить";
+        if (label != null)
+            label.text = !locked ? "Закрепить" : modelGestureController != null ? "Открепить" : "Переместить";
     }
 }

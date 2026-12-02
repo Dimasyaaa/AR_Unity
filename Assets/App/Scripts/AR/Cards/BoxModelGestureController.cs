@@ -1,313 +1,252 @@
-using System;
 using System.Collections.Generic;
-using System.Linq;
 using UnityEngine;
 using UnityEngine.EventSystems;
 using UnityEngine.InputSystem;
 using UnityEngine.InputSystem.Controls;
-using UnityEngine.XR.Interaction.Toolkit.Interactables;
+using UnityEngine.InputSystem.EnhancedTouch;
+using UnityEngine.UI;
+using FingerTouch = UnityEngine.InputSystem.EnhancedTouch.Touch;
 
-/// <summary>
-/// Перемещает и масштабирует всю карточку с 3D-моделью касанием или мышью.
-/// Это позволяет управлять ей так же, как остальными AR-карточками.
-/// </summary>
+/// <summary>Управление размещённой моделью через Input System.</summary>
 public sealed class BoxModelGestureController : MonoBehaviour
 {
-    [Header("Настройки жестов")]
-    [SerializeField, Min(0.1f)] private float minimumScaleMultiplier = 0.5f;
+    [SerializeField] private Transform modelRoot;
+    [SerializeField] private BoxCollider modelCollider;
+    [SerializeField, Min(.1f)] private float minimumScaleMultiplier = .5f;
     [SerializeField, Min(1f)] private float maximumScaleMultiplier = 2.5f;
     [SerializeField, Min(1f)] private float dragThresholdPixels = 12f;
     [SerializeField, Min(1f)] private float raycastDistance = 30f;
 
-    private readonly Dictionary<int, Vector2> pointers = new();
-    private readonly Dictionary<int, Vector2> pointerStartPositions = new();
-    private static readonly List<RaycastResult> UiRaycastResults = new(8);
-
-    private Transform cardRoot;
+    private readonly List<RaycastResult> uiHits = new(8);
     private Camera interactionCamera;
-    private Vector3 initialScale;
+    private ButtonControl mouseButton;
+    private int? primaryTouchId;
+    private int? secondaryTouchId;
+    private Vector2 gestureStart;
+    private Quaternion rotationStart;
+    private Plane movementPlane;
     private Vector3 dragOffset;
-    private Vector3 pinchStartScale;
-    private float pinchStartDistance;
-    private bool selected;
-    private bool pointerMoved;
-    private bool pinchActive;
-    private bool locked;
+    private Vector2 pinchVector;
+    private float pinchScale;
+    private bool dragging;
 
-    /// <summary>Сообщает карточке заголовка о закреплении или разблокировке.</summary>
-    public event Action<string, bool> LockStateChanged;
+    internal bool IsLocked { get; private set; }
 
-    /// <summary>Подготавливает всю карточку к управлению жестами.</summary>
-    public void Initialize(Transform root, Camera cameraOverride = null)
+    private void OnEnable() => EnhancedTouchSupport.Enable();
+
+    private void OnDisable()
     {
-        cardRoot = root != null ? root : transform;
-        interactionCamera = cameraOverride != null ? cameraOverride : Camera.main;
-        initialScale = cardRoot.localScale;
-        locked = false;
-
-        // На этой карточке ввод обрабатывает данный компонент, чтобы касание
-        // не одновременно перемещало объект средствами XR и скрипта.
-        XRGrabInteractable xrGrab = cardRoot.GetComponent<XRGrabInteractable>();
-        if (xrGrab != null)
-            xrGrab.enabled = false;
+        ResetGesture();
+        EnhancedTouchSupport.Disable();
     }
 
-    /// <summary>Меняет состояние фиксации, вызывается видимой кнопкой в prefab.</summary>
-    public void SetCardLocked(bool value)
+    internal void SetCardLocked(bool value)
     {
-        if (locked == value)
-            return;
+        IsLocked = value;
+        ResetGesture();
+    }
 
-        locked = value;
-        if (locked)
-            ClearActiveGesture();
+    internal bool TryScale(float multiplier, bool reset = false)
+    {
+        if (IsLocked || modelRoot == null || modelCollider == null || !modelCollider.enabled)
+            return false;
 
-        Debug.Log($"[3D-карточка] {(locked ? "Карточка закреплена" : "Перемещение и масштабирование карточки разрешены")}");
-        LockStateChanged?.Invoke(cardRoot != null ? cardRoot.name : gameObject.name, locked);
+        SetModelScale(reset ? 1f : modelRoot.localScale.x * multiplier);
+        return true;
     }
 
     private void Update()
     {
-        if (cardRoot == null)
+        if (IsLocked || modelCollider == null || !modelCollider.enabled ||
+            VoiceHelpController.IsOpen || ARCardModeSelector.ActiveDialog != null ||
+            (InventoryReportCapture.Active != null && !InventoryReportCapture.Active.IsCameraOpen))
+        {
+            ResetGesture();
             return;
+        }
 
         if (interactionCamera == null)
             interactionCamera = Camera.main;
-
-        bool touchActive = ProcessTouchscreen();
-        if (touchActive || pointers.Count > 0)
-        {
-            ApplyGesture();
-            return;
-        }
-
-        ProcessMouse();
-    }
-
-    /// <summary>Обрабатывает перетаскивание и масштабирование двумя пальцами.</summary>
-    private bool ProcessTouchscreen()
-    {
-        Touchscreen screen = Touchscreen.current;
-        if (screen == null)
-            return false;
-
-        bool touchActive = false;
-        foreach (TouchControl touch in screen.touches)
-        {
-            int pointerId = touch.touchId.ReadValue();
-            Vector2 position = touch.position.ReadValue();
-            if (touch.press.wasPressedThisFrame || touch.press.isPressed || touch.press.wasReleasedThisFrame)
-                touchActive = true;
-
-            if (touch.press.wasPressedThisFrame)
-                BeginPointer(pointerId, position);
-
-            if (touch.press.isPressed && pointers.ContainsKey(pointerId))
-                pointers[pointerId] = position;
-
-            if (touch.press.wasReleasedThisFrame)
-                EndPointer(pointerId);
-        }
-
-        return touchActive;
-    }
-
-    /// <summary>Поддерживает мышь и колесо прокрутки в Unity Game Mode.</summary>
-    private void ProcessMouse()
-    {
-        Mouse mouse = Mouse.current;
-        if (mouse == null)
+        if (interactionCamera == null)
             return;
 
-        const int mousePointerId = -1;
-        Vector2 position = mouse.position.ReadValue();
-        if (mouse.leftButton.wasPressedThisFrame)
-            BeginPointer(mousePointerId, position);
-
-        if (mouse.leftButton.isPressed && pointers.ContainsKey(mousePointerId))
-            pointers[mousePointerId] = position;
-
-        if (mouse.leftButton.wasReleasedThisFrame)
-            EndPointer(mousePointerId);
-
-        ApplyGesture();
-
-        Vector2 scroll = mouse.scroll.ReadValue();
-        if (!locked && Mathf.Abs(scroll.y) > 0.01f && (selected || HitCard(position)))
-            ScaleCard(Mathf.Pow(1.1f, scroll.y / 120f), cardRoot.localScale);
-    }
-
-    /// <summary>Начинает жест, только если касание попало в эту карточку.</summary>
-    private void BeginPointer(int pointerId, Vector2 position)
-    {
-        if (locked || IsPointerOverUi(pointerId, position))
-            return;
-
-        if (pointers.Count == 0)
+        if (FingerTouch.activeTouches.Count > 0)
         {
-            if (!HitCard(position))
-                return;
-
-            selected = true;
-            pointerMoved = false;
-            pinchActive = false;
-            UpdateDragOffset(position);
-        }
-        else if (!selected || pointers.Count >= 2 || !HitCard(position))
-        {
-            return;
-        }
-
-        pointers[pointerId] = position;
-        pointerStartPositions[pointerId] = position;
-    }
-
-    /// <summary>Завершает один указатель и сбрасывает захват после последнего.</summary>
-    private void EndPointer(int pointerId)
-    {
-        if (!pointers.Remove(pointerId))
-            return;
-
-        pointerStartPositions.Remove(pointerId);
-        if (pointers.Count < 2)
-            pinchActive = false;
-
-        if (pointers.Count == 1)
-        {
-            UpdateDragOffset(pointers.Values.First());
-            pointerStartPositions[pointers.Keys.First()] = pointers.Values.First();
-            pointerMoved = false;
+            mouseButton = null;
+            UpdateTouch();
         }
         else
         {
-            selected = false;
-            pointerMoved = false;
+            primaryTouchId = null;
+            secondaryTouchId = null;
+            UpdateMouse();
         }
     }
 
-    /// <summary>Перемещает карточку одним пальцем и масштабирует двумя.</summary>
-    private void ApplyGesture()
+    private void UpdateTouch()
     {
-        if (locked || !selected || pointers.Count == 0)
-            return;
-
-        if (pointers.Count >= 2)
+        var touches = FingerTouch.activeTouches;
+        FingerTouch? primary = null;
+        FingerTouch? secondary = null;
+        foreach (FingerTouch touch in touches)
         {
-            Vector2[] positions = pointers.Values.Take(2).ToArray();
-            float distance = Vector2.Distance(positions[0], positions[1]);
-            if (distance <= 1f)
-                return;
+            if (!touch.inProgress) continue;
+            if (touch.touchId == primaryTouchId) primary = touch;
+            if (touch.touchId == secondaryTouchId) secondary = touch;
+        }
 
-            if (!pinchActive)
+        // После щипка оставшийся палец продолжает перенос без скачка.
+        if (!primary.HasValue || (!secondary.HasValue && secondaryTouchId.HasValue))
+        {
+            primary ??= secondary;
+            primaryTouchId = primary?.touchId;
+            secondaryTouchId = null;
+            secondary = null;
+            if (primary.HasValue)
+                BeginDrag(primary.Value.screenPosition);
+        }
+
+        foreach (FingerTouch touch in touches)
+        {
+            if (touch.phase != UnityEngine.InputSystem.TouchPhase.Began ||
+                touch.touchId == primaryTouchId || touch.touchId == secondaryTouchId)
+                continue;
+            if (IsOverControl(touch.touchId, touch.screenPosition))
+                continue;
+
+            if (!primary.HasValue)
             {
-                pinchActive = true;
-                pinchStartDistance = distance;
-                pinchStartScale = cardRoot.localScale;
+                if (!HitModel(touch.screenPosition)) continue;
+                primary = touch;
+                primaryTouchId = touch.touchId;
+                BeginDrag(touch.screenPosition);
             }
+            else if (!secondary.HasValue)
+            {
+                secondary = touch;
+                secondaryTouchId = touch.touchId;
+                pinchVector = touch.screenPosition - primary.Value.screenPosition;
+                pinchScale = modelRoot.localScale.x;
+                rotationStart = modelRoot.localRotation;
+            }
+        }
 
-            if (pinchStartDistance > 1f)
-                ScaleCard(distance / pinchStartDistance, pinchStartScale);
+        if (!primary.HasValue)
+            return;
 
+        Vector2 position = primary.Value.screenPosition;
+        if (!secondary.HasValue)
+        {
+            Drag(position);
             return;
         }
 
-        KeyValuePair<int, Vector2> pointer = pointers.First();
-        if (pointerStartPositions.TryGetValue(pointer.Key, out Vector2 start) &&
-            Vector2.Distance(start, pointer.Value) > dragThresholdPixels)
-            pointerMoved = true;
+        Vector2 currentVector = secondary.Value.screenPosition - position;
+        if (currentVector.sqrMagnitude < 4f || pinchVector.sqrMagnitude < 4f)
+            return;
 
-        if (pointerMoved)
-            MoveCard(pointer.Value);
+        SetModelScale(pinchScale * currentVector.magnitude / pinchVector.magnitude);
+        modelRoot.localRotation = rotationStart *
+            Quaternion.AngleAxis(-Vector2.SignedAngle(pinchVector, currentVector), Vector3.up);
     }
 
-    /// <summary>Проверяет попадание в карточку или в любой её дочерний объект.</summary>
-    private bool HitCard(Vector2 screenPosition)
+    private void UpdateMouse()
     {
-        if (interactionCamera == null)
+        Mouse mouse = Mouse.current;
+        if (mouse == null) return;
+
+        Vector2 position = mouse.position.ReadValue();
+        ButtonControl pressed = mouse.leftButton.wasPressedThisFrame ? mouse.leftButton :
+            mouse.rightButton.wasPressedThisFrame ? mouse.rightButton : null;
+        if (mouseButton == null && pressed != null && !IsOverControl(-1, position) && HitModel(position))
+        {
+            mouseButton = pressed;
+            BeginDrag(position);
+            rotationStart = modelRoot.localRotation;
+        }
+
+        if (mouseButton != null)
+        {
+            if (!mouseButton.isPressed)
+                mouseButton = null;
+            else if (mouseButton == mouse.leftButton)
+                Drag(position);
+            else
+                modelRoot.localRotation = rotationStart * Quaternion.AngleAxis(
+                    (position.x - gestureStart.x) * .35f, Vector3.up);
+        }
+
+        float scroll = mouse.scroll.ReadValue().y;
+        if (Mathf.Abs(scroll) > .01f && !IsOverControl(-1, position) && HitModel(position))
+        {
+            float steps = Mathf.Abs(scroll) >= 120f ? scroll / 120f : Mathf.Clamp(scroll, -4f, 4f);
+            TryScale(Mathf.Pow(1.12f, steps));
+        }
+    }
+
+    private void BeginDrag(Vector2 position)
+    {
+        gestureStart = position;
+        dragging = false;
+        movementPlane = new Plane(interactionCamera.transform.forward, transform.position);
+        Ray ray = interactionCamera.ScreenPointToRay(position);
+        dragOffset = movementPlane.Raycast(ray, out float distance)
+            ? transform.position - ray.GetPoint(distance)
+            : Vector3.zero;
+    }
+
+    private void Drag(Vector2 position)
+    {
+        dragging |= (position - gestureStart).sqrMagnitude >= dragThresholdPixels * dragThresholdPixels;
+        Ray ray = interactionCamera.ScreenPointToRay(position);
+        if (dragging && movementPlane.Raycast(ray, out float distance))
+            transform.position = ray.GetPoint(distance) + dragOffset;
+    }
+
+    private bool HitModel(Vector2 position)
+    {
+        // Transform был изменён жестом в этом же кадре. Луч должен видеть текущий коллайдер.
+        Physics.SyncTransforms();
+        Ray ray = interactionCamera.ScreenPointToRay(position);
+        if (!modelCollider.Raycast(ray, out RaycastHit modelHit, raycastDistance))
             return false;
 
-        Ray ray = interactionCamera.ScreenPointToRay(screenPosition);
-        RaycastHit[] hits = Physics.RaycastAll(ray, raycastDistance, Physics.DefaultRaycastLayers,
-            QueryTriggerInteraction.Ignore);
-        Array.Sort(hits, (left, right) => left.distance.CompareTo(right.distance));
-
-        foreach (RaycastHit hit in hits)
+        foreach (RaycastHit hit in Physics.RaycastAll(ray, modelHit.distance, Physics.DefaultRaycastLayers,
+                     QueryTriggerInteraction.Ignore))
         {
-            if (hit.transform == cardRoot || hit.transform.IsChildOf(cardRoot))
-                return true;
-
-            // Не даём лучу проходить сквозь другую уже размещённую карточку.
-            ARPlacedCardMarker otherCard = hit.transform.GetComponentInParent<ARPlacedCardMarker>();
-            if (otherCard != null && otherCard.transform != cardRoot)
+            ARPlacedCardMarker marker = hit.collider.GetComponentInParent<ARPlacedCardMarker>();
+            if (marker != null && marker.transform != transform)
                 return false;
         }
-
-        return false;
+        return true;
     }
 
-    /// <summary>Перемещает корневой объект в плоскости перед камерой без рывка.</summary>
-    private void MoveCard(Vector2 screenPosition)
-    {
-        if (interactionCamera == null)
-            return;
-
-        Plane movementPlane = new(interactionCamera.transform.forward, cardRoot.position);
-        Ray ray = interactionCamera.ScreenPointToRay(screenPosition);
-        if (movementPlane.Raycast(ray, out float distance))
-            cardRoot.position = ray.GetPoint(distance) + dragOffset;
-    }
-
-    /// <summary>Сохраняет смещение точки касания относительно карточки.</summary>
-    private void UpdateDragOffset(Vector2 screenPosition)
-    {
-        if (interactionCamera == null)
-            return;
-
-        Plane movementPlane = new(interactionCamera.transform.forward, cardRoot.position);
-        Ray ray = interactionCamera.ScreenPointToRay(screenPosition);
-        if (movementPlane.Raycast(ray, out float distance))
-            dragOffset = cardRoot.position - ray.GetPoint(distance);
-    }
-
-    /// <summary>Ограничивает масштаб карточки относительно исходного размера.</summary>
-    private void ScaleCard(float multiplier, Vector3 startScale)
-    {
-        if (initialScale.sqrMagnitude < 0.000001f)
-            return;
-
-        float currentMultiplier = startScale.x / initialScale.x;
-        float targetMultiplier = Mathf.Clamp(currentMultiplier * multiplier,
-            minimumScaleMultiplier, maximumScaleMultiplier);
-        cardRoot.localScale = initialScale * targetMultiplier;
-    }
-
-    /// <summary>Сбрасывает выбранный объект при закреплении.</summary>
-    private void ClearActiveGesture()
-    {
-        pointers.Clear();
-        pointerStartPositions.Clear();
-        selected = false;
-        pointerMoved = false;
-        pinchActive = false;
-    }
-
-    /// <summary>Проверяет UI-лучом, не нажимает ли пользователь кнопку карточки.</summary>
-    private static bool IsPointerOverUi(int pointerId, Vector2 screenPosition)
+    private bool IsOverControl(int pointerId, Vector2 position)
     {
         EventSystem eventSystem = EventSystem.current;
         if (eventSystem == null)
             return false;
 
-        // Выполняем raycast сразу по позиции касания, чтобы результат не зависел от
-        // порядка Update у EventSystem и контроллера жестов.
-        var pointer = new PointerEventData(eventSystem)
+        var pointer = new PointerEventData(eventSystem) { pointerId = pointerId, position = position };
+        eventSystem.RaycastAll(pointer, uiHits);
+        foreach (RaycastResult hit in uiHits)
         {
-            pointerId = pointerId,
-            position = screenPosition
-        };
+            if (hit.module is GraphicRaycaster &&
+                (ExecuteEvents.GetEventHandler<IPointerClickHandler>(hit.gameObject) != null ||
+                 ExecuteEvents.GetEventHandler<IDragHandler>(hit.gameObject) != null))
+                return true;
+        }
+        return false;
+    }
 
-        UiRaycastResults.Clear();
-        eventSystem.RaycastAll(pointer, UiRaycastResults);
-        return UiRaycastResults.Any(result => result.module is UnityEngine.UI.GraphicRaycaster);
+    private void SetModelScale(float scale) =>
+        modelRoot.localScale = Vector3.one * Mathf.Clamp(scale, minimumScaleMultiplier, maximumScaleMultiplier);
+
+    private void ResetGesture()
+    {
+        primaryTouchId = null;
+        secondaryTouchId = null;
+        mouseButton = null;
+        dragging = false;
     }
 }

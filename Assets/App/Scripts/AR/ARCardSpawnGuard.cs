@@ -48,10 +48,13 @@ public sealed class ARCardSpawnGuard : MonoBehaviour
         }
         else
         {
-            OrientCanvasesToPlacementSurface(instance);
             var marker = instance.GetComponent<ARPlacedCardMarker>() ?? instance.AddComponent<ARPlacedCardMarker>();
             marker.PrefabName = prefabName;
-            EnableXRManipulation(instance);
+            if (instance.GetComponent<BoxModelGestureController>() == null)
+            {
+                OrientCanvasesToPlacementSurface(instance);
+                EnableXRManipulation(instance);
+            }
         }
 
         ARCardSpawnUtility.DisablePlacement();

@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Text;
+using System.Threading.Tasks;
 using ArInventory.Local;
 using UnityEngine;
 using UnityEngine.Networking;
@@ -51,6 +52,7 @@ namespace ArInventory.Network
     [Serializable]
     public sealed class InventoryAssignedBox
     {
+        public bool completed;
         public long qrCodeId;
         public string qrCode;
         public string title;
@@ -60,6 +62,7 @@ namespace ArInventory.Network
     [Serializable]
     public sealed class InventoryAssignmentResponse
     {
+        public string title;
         public bool success;
         public string clientBatchId;
         public int expectedBoxCount;
@@ -79,6 +82,7 @@ namespace ArInventory.Network
     [Serializable]
     public sealed class InventoryAssignmentHistory
     {
+        public string title;
         public string clientBatchId;
         public int expectedBoxCount;
         public int completedBoxCount;
@@ -95,6 +99,13 @@ namespace ArInventory.Network
     {
         private const string BaseAddressKey = "ArInventory.ApiBaseUrl";
         private static string lastLoggedBaseUrl;
+
+        [Serializable]
+        private sealed class DepartmentLoginPayload
+        {
+            public string departmentCode;
+            public string password;
+        }
 
         // Используется только этим клиентом: адрес выбирается из сохранённой настройки
         // или из адресов по умолчанию для Unity Editor и Android.
@@ -131,7 +142,62 @@ namespace ArInventory.Network
             }
         }
 
-        /// <summary>Получает из API карточку коробки по тексту её QR-кода.</summary>
+        /// <summary>Проверяет пароль отдела и сохраняет локальный хеш для последующего входа без сети.</summary>
+        public static void SignInDepartment(MonoBehaviour runner, string departmentCode, string password,
+            Action onSuccess, Action<string> onError)
+        {
+            runner.StartCoroutine(SignInDepartmentRoutine(departmentCode, password, onSuccess, onError));
+        }
+
+        private static IEnumerator SignInDepartmentRoutine(string departmentCode, string password,
+            Action onSuccess, Action<string> onError)
+        {
+            string server = BaseUrl;
+            string cacheKey = $"ArInventory.DepartmentLogin.{server}.{departmentCode}";
+            var payload = new DepartmentLoginPayload { departmentCode = departmentCode, password = password };
+            byte[] bytes = Encoding.UTF8.GetBytes(JsonUtility.ToJson(payload));
+            using var request = new UnityWebRequest(server + "/api/auth/department", "POST");
+            request.uploadHandler = new UploadHandlerRaw(bytes);
+            request.downloadHandler = new DownloadHandlerBuffer();
+            request.SetRequestHeader("Content-Type", "application/json");
+            request.timeout = 8;
+            yield return request.SendWebRequest();
+
+            if (request.result == UnityWebRequest.Result.Success)
+            {
+                var hashTask = Task.Run(() => BCrypt.Net.BCrypt.EnhancedHashPassword(password));
+                while (!hashTask.IsCompleted) yield return null;
+                if (hashTask.Status == TaskStatus.RanToCompletion)
+                {
+                    PlayerPrefs.SetString(cacheKey, hashTask.Result);
+                    PlayerPrefs.Save();
+                }
+                onSuccess?.Invoke();
+                yield break;
+            }
+
+            if (request.result != UnityWebRequest.Result.ConnectionError)
+            {
+                onError?.Invoke(request.responseCode == 401 ? "Неверный пароль отдела." : ReadableError(request));
+                yield break;
+            }
+
+            string savedHash = PlayerPrefs.GetString(cacheKey, string.Empty);
+            if (string.IsNullOrEmpty(savedHash))
+            {
+                onError?.Invoke("Для первого входа в этот отдел подключитесь к серверу.");
+                yield break;
+            }
+
+            var verifyTask = Task.Run(() => BCrypt.Net.BCrypt.EnhancedVerify(password, savedHash));
+            while (!verifyTask.IsCompleted) yield return null;
+            if (verifyTask.Status == TaskStatus.RanToCompletion && verifyTask.Result)
+                onSuccess?.Invoke();
+            else
+                onError?.Invoke("Пароль для входа без сети не подошёл. Подключитесь к серверу и повторите.");
+        }
+
+        /// <summary>Получает из API карточку МТР по тексту её QR-кода.</summary>
         public static void GetBox(MonoBehaviour runner, string qrCode,
             Action<InventoryBoxResponse> onSuccess, Action<string> onError)
         {
@@ -152,18 +218,11 @@ namespace ArInventory.Network
             runner.StartCoroutine(GetBoxModelRoutine(qrCode, onSuccess, onError));
         }
 
-        /// <summary>Запрашивает назначенное администратором задание конкретного сотрудника.</summary>
-        public static void GetActiveAssignment(MonoBehaviour runner, long userId,
-            Action<InventoryAssignmentResponse> onSuccess, Action<string> onError)
-        {
-            runner.StartCoroutine(GetActiveAssignmentRoutine(userId, onSuccess, onError));
-        }
-
-        /// <summary>Загружает активное назначение и историю завершённых инвентаризаций.</summary>
-        public static void GetAssignmentOverview(MonoBehaviour runner, long userId,
+        /// <summary>Загружает активную опись и историю выбранного отдела.</summary>
+        public static void GetAssignmentOverview(MonoBehaviour runner, string departmentCode,
             Action<InventoryAssignmentOverviewResponse> onSuccess, Action<string> onError)
         {
-            runner.StartCoroutine(GetAssignmentOverviewRoutine(userId, onSuccess, onError));
+            runner.StartCoroutine(GetAssignmentOverviewRoutine(departmentCode, onSuccess, onError));
         }
 
         /// <summary>Отправляет завершённую инвентаризацию на сервер.</summary>
@@ -186,6 +245,9 @@ namespace ArInventory.Network
             Action<InventoryBoxResponse> onSuccess, Action<string> onError)
         {
             string url = $"{BaseUrl}/api/inventory/boxes?qrCode={UnityWebRequest.EscapeURL(qrCode)}";
+            var batch = LocalDatabase.Instance?.GetActiveInventoryBatch(SessionManager.DepartmentCode);
+            if (Guid.TryParse(batch?.client_batch_id, out var batchId))
+                url += $"&clientBatchId={batchId:D}";
             using (var request = UnityWebRequest.Get(url))
             {
                 request.timeout = 10;
@@ -229,31 +291,10 @@ namespace ArInventory.Network
             }
         }
 
-        private static IEnumerator GetActiveAssignmentRoutine(long userId,
-            Action<InventoryAssignmentResponse> onSuccess, Action<string> onError)
-        {
-            // Без авторизации запрашиваем единственную общую опись без идентификатора сотрудника.
-            string url = SessionManager.AuthenticationEnabled
-                ? $"{BaseUrl}/api/inventory/assignments/{userId}/active"
-                : $"{BaseUrl}/api/inventory/assignments/active";
-            using (var request = UnityWebRequest.Get(url))
-            {
-                request.timeout = 10;
-                yield return request.SendWebRequest();
-                if (request.result != UnityWebRequest.Result.Success)
-                { onError?.Invoke(ReadableError(request)); yield break; }
-
-                var response = JsonUtility.FromJson<InventoryAssignmentResponse>(request.downloadHandler.text);
-                if (response == null || !response.success || response.boxes == null || response.boxes.Length == 0)
-                { onError?.Invoke("Сервер вернул некорректное назначение коробок."); yield break; }
-                onSuccess?.Invoke(response);
-            }
-        }
-
-        private static IEnumerator GetAssignmentOverviewRoutine(long userId,
+        private static IEnumerator GetAssignmentOverviewRoutine(string departmentCode,
             Action<InventoryAssignmentOverviewResponse> onSuccess, Action<string> onError)
         {
-            string url = $"{BaseUrl}/api/inventory/assignments/{userId}/overview";
+            string url = $"{BaseUrl}/api/inventory/assignments/departments/{UnityWebRequest.EscapeURL(departmentCode)}/overview";
             using (var request = UnityWebRequest.Get(url))
             {
                 request.timeout = 10;
@@ -265,6 +306,8 @@ namespace ArInventory.Network
                 if (response == null)
                 { onError?.Invoke("Сервер вернул некорректный список инвентаризаций."); yield break; }
                 response.history ??= Array.Empty<InventoryAssignmentHistory>();
+                if (response.activeAssignment != null && !response.activeAssignment.success)
+                    response.activeAssignment = null;
                 if (response.activeAssignment != null &&
                     (response.activeAssignment.boxes == null || response.activeAssignment.boxes.Length == 0))
                 { onError?.Invoke("В назначении не найдено ни одной коробки."); yield break; }

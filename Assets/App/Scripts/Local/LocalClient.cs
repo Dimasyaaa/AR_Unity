@@ -124,7 +124,6 @@ namespace ArInventory.Local
                 department = user.department
             };
 
-            SessionManager.SetUser((int)user.id, user.full_name);
             onSuccess?.Invoke(response);
         }
 

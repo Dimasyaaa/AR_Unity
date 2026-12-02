@@ -16,9 +16,9 @@ public static class QrAdminEndpoints
 {
     public static IEndpointRouteBuilder MapQrAdminEndpoints(this IEndpointRouteBuilder endpoints)
     {
-        endpoints.MapGet("/api/admin/qr", async (QrRepository qrRepo) =>
+        endpoints.MapGet("/api/admin/qr", async (long? batchId, QrRepository qrRepo) =>
         {
-            var items = await qrRepo.GetAllQrCodesAsync();
+            var items = await qrRepo.GetAllQrCodesAsync(batchId);
             return Results.Ok(items);
         })
         .WithTags("Admin: QR")

@@ -2,6 +2,7 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Collections.Generic;
 using System.Linq;
+using ArInventory.Network;
 using UnityEngine;
 using UnityEngine.Networking;
 using SQLite;
@@ -226,6 +227,13 @@ namespace ArInventory.Local
                         }
 
                         cached.user_id = assignment.user_id;
+                        if (!string.IsNullOrEmpty(assignment.department_code))
+                            cached.department_code = assignment.department_code;
+                        if (!string.IsNullOrEmpty(assignment.title))
+                            cached.title = assignment.title;
+                        cached.server_completed_qr_codes = string.Join("|",
+                            SplitQrCodes(cached.server_completed_qr_codes)
+                                .Union(SplitQrCodes(assignment.server_completed_qr_codes), System.StringComparer.OrdinalIgnoreCase));
                         cached.expected_box_count = assignment.expected_box_count;
                         cached.assigned_qr_codes = assignment.assigned_qr_codes;
                         cached.started_at = string.IsNullOrWhiteSpace(cached.started_at)
@@ -310,17 +318,27 @@ namespace ArInventory.Local
         }
 
         /// <summary>Кэширует назначение сервера, чтобы сотрудник мог продолжить работу без сети.</summary>
-        public LocalInventoryBatch SaveAssignedInventoryBatch(string clientBatchId, long userId,
-            IReadOnlyList<string> assignedQrCodes)
+        public LocalInventoryBatch SaveAssignedInventoryBatch(string departmentCode, InventoryAssignmentResponse assignment)
         {
-            if (!IsReady || userId < 0 || string.IsNullOrWhiteSpace(clientBatchId))
+            if (!IsReady || string.IsNullOrEmpty(departmentCode))
                 return null;
 
-            var normalizedCodes = assignedQrCodes?
-                .Where(code => !string.IsNullOrWhiteSpace(code))
-                .Select(GetQrIdentity)
+            // Ответ без описи закрывает устаревшее назначение. Сами отчёты остаются в очереди.
+            if (assignment == null)
+            {
+                SuspendOtherAssignments(departmentCode, null);
+                return null;
+            }
+
+            var clientBatchId = assignment.clientBatchId;
+            if (string.IsNullOrWhiteSpace(clientBatchId))
+                return null;
+
+            var normalizedCodes = assignment.boxes
+                .Where(box => box != null && !string.IsNullOrWhiteSpace(box.qrCode))
+                .Select(box => GetQrIdentity(box.qrCode))
                 .Distinct(System.StringComparer.OrdinalIgnoreCase)
-                .ToList() ?? new List<string>();
+                .ToList();
             if (normalizedCodes.Count == 0)
                 return null;
 
@@ -328,38 +346,58 @@ namespace ArInventory.Local
                 .ToList()
                 .FirstOrDefault(batch => batch.client_batch_id == clientBatchId);
 
-            // Предыдущее назначение сохраняет свои отчёты, но перестаёт быть активным.
-            foreach (var previous in db.Table<LocalInventoryBatch>().ToList()
-                         .Where(batch => batch.user_id == userId && batch.status == "in_progress" &&
-                                         batch.client_batch_id != clientBatchId))
-            {
-                previous.status = "cancelled";
-                db.Update(previous);
-            }
-
             var batch = existing ?? new LocalInventoryBatch();
             bool wasCompleted = batch.status == "completed";
             batch.client_batch_id = clientBatchId;
-            batch.user_id = userId;
+            batch.user_id = 0;
+            batch.department_code = departmentCode;
+            batch.title = assignment.title;
             // Число коробок берём из фактического списка QR-кодов администратора.
             batch.expected_box_count = normalizedCodes.Count;
             batch.assigned_qr_codes = string.Join("|", normalizedCodes);
+            batch.server_completed_qr_codes = string.Join("|", assignment.boxes
+                .Where(box => box != null && box.completed && !string.IsNullOrWhiteSpace(box.qrCode))
+                .Select(box => GetQrIdentity(box.qrCode)));
             if (string.IsNullOrWhiteSpace(batch.started_at))
                 batch.started_at = System.DateTime.UtcNow.ToString("o");
             batch.status = wasCompleted ? "completed" : "in_progress";
-            if (existing == null)
-                db.Insert(batch);
-            else
-                db.Update(batch);
-
-            if (!wasCompleted && GetCompletedBoxCount(clientBatchId) >= batch.expected_box_count)
+            db.RunInTransaction(() =>
             {
-                batch.status = "completed";
-                batch.completed_at = System.DateTime.UtcNow.ToString("o");
-                db.Update(batch);
-            }
+                SuspendOtherAssignments(departmentCode, clientBatchId);
+                if (existing == null)
+                    db.Insert(batch);
+                else
+                    db.Update(batch);
+
+                if (!wasCompleted && GetCompletedBoxCount(clientBatchId) >= batch.expected_box_count)
+                {
+                    batch.status = "completed";
+                    batch.completed_at = System.DateTime.UtcNow.ToString("o");
+                    db.Update(batch);
+                }
+            });
             return batch;
         }
+
+        private void SuspendOtherAssignments(string departmentCode, string clientBatchId)
+        {
+            foreach (var previous in db.Table<LocalInventoryBatch>()
+                         .Where(batch => batch.department_code == departmentCode && batch.status == "in_progress")
+                         .ToList())
+            {
+                if (previous.client_batch_id == clientBatchId) continue;
+                previous.status = "cancelled";
+                db.Update(previous);
+            }
+        }
+
+        private static string[] SplitQrCodes(string codes) =>
+            (codes ?? string.Empty).Split(new[] { '|' }, System.StringSplitOptions.RemoveEmptyEntries);
+
+        internal LocalInventoryBatch FindInventoryBatch(string clientBatchId) =>
+            IsReady && !string.IsNullOrEmpty(clientBatchId)
+                ? db.Table<LocalInventoryBatch>().FirstOrDefault(batch => batch.client_batch_id == clientBatchId)
+                : null;
 
         /// <summary>Сохраняет обновлённый статус назначенного запуска.</summary>
         public void UpdateInventoryBatch(LocalInventoryBatch batch)
@@ -417,54 +455,40 @@ namespace ArInventory.Local
             return batch;
         }
 
-        /// <summary>Возвращает запуск сотрудника или закрепляет за ним нераспределённую общую опись.</summary>
-        public LocalInventoryBatch GetActiveInventoryBatch(long userId)
+        /// <summary>Возвращает последнюю активную опись выбранного отдела.</summary>
+        public LocalInventoryBatch GetActiveInventoryBatch(string departmentCode)
         {
-            if (!IsReady || userId < 0)
+            if (!IsReady || string.IsNullOrEmpty(departmentCode))
                 return null;
 
-            List<LocalInventoryBatch> batches = db.Table<LocalInventoryBatch>().ToList();
-
-            LocalInventoryBatch personalBatch = batches
-                .FirstOrDefault(batch => batch.user_id == userId && batch.status == "in_progress");
-            if (personalBatch != null)
-                return personalBatch;
-
-            // В старом режиме закрепляем общую опись за сотрудником; ноль остаётся общим терминалом.
-            LocalInventoryBatch sharedBatch = batches
-                .Where(batch => batch.user_id == 0 && batch.status == "in_progress")
+            return db.Table<LocalInventoryBatch>()
+                .Where(batch => batch.department_code == departmentCode && batch.status == "in_progress")
                 .OrderByDescending(batch => batch.started_at)
                 .FirstOrDefault();
-            if (sharedBatch == null)
-                return null;
-
-            sharedBatch.user_id = userId;
-            db.Update(sharedBatch);
-            return sharedBatch;
         }
 
         /// <summary>Возвращает последний запуск сотрудника для итогового экрана.</summary>
-        public LocalInventoryBatch GetLatestInventoryBatch(long userId)
+        public LocalInventoryBatch GetLatestInventoryBatch(string departmentCode)
         {
-            if (!IsReady || userId < 0)
+            if (!IsReady || string.IsNullOrEmpty(departmentCode))
                 return null;
 
             return db.Table<LocalInventoryBatch>()
                 .ToList()
-                .Where(batch => batch.user_id == userId)
+                .Where(batch => batch.department_code == departmentCode && batch.status != "cancelled")
                 .OrderByDescending(batch => batch.started_at)
                 .FirstOrDefault();
         }
 
         /// <summary>Возвращает последние завершённые проверки, сохранённые на этом устройстве.</summary>
-        public List<LocalInventoryBatch> GetCompletedInventoryBatches(long userId, int limit)
+        public List<LocalInventoryBatch> GetCompletedInventoryBatches(string departmentCode, int limit)
         {
-            if (!IsReady || userId < 0 || limit <= 0)
+            if (!IsReady || string.IsNullOrEmpty(departmentCode) || limit <= 0)
                 return new List<LocalInventoryBatch>();
 
             return db.Table<LocalInventoryBatch>()
                 .ToList()
-                .Where(batch => batch.user_id == userId && batch.status == "completed")
+                .Where(batch => batch.department_code == departmentCode && batch.status == "completed")
                 .OrderByDescending(batch => string.IsNullOrWhiteSpace(batch.completed_at)
                     ? batch.started_at
                     : batch.completed_at)
@@ -472,20 +496,23 @@ namespace ArInventory.Local
                 .ToList();
         }
 
-        /// <summary>Считает уникальные коробки, для которых в этом запуске сохранён отчёт.</summary>
-        public int GetCompletedBoxCount(string clientBatchId)
+        /// <summary>Объединяет проверенные позиции с сервера и отчёты, сохранённые на устройстве.</summary>
+        public HashSet<string> GetCompletedQrCodes(string clientBatchId)
         {
+            var completed = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
             if (!IsReady || string.IsNullOrWhiteSpace(clientBatchId))
-                return 0;
+                return completed;
 
-            return db.Table<LocalInventoryRun>()
-                .ToList()
+            completed.UnionWith(SplitQrCodes(FindInventoryBatch(clientBatchId)?.server_completed_qr_codes));
+            completed.UnionWith(db.Table<LocalInventoryRun>()
                 .Where(run => run.client_batch_id == clientBatchId)
+                .ToList()
                 .Select(run => GetQrIdentity(run.qr_code))
-                .Where(code => !string.IsNullOrWhiteSpace(code))
-                .Distinct(System.StringComparer.OrdinalIgnoreCase)
-                .Count();
+                .Where(code => !string.IsNullOrWhiteSpace(code)));
+            return completed;
         }
+
+        public int GetCompletedBoxCount(string clientBatchId) => GetCompletedQrCodes(clientBatchId).Count;
 
         /// <summary>Проверяет, не завершал ли сотрудник эту коробку в текущем запуске.</summary>
         public bool HasCompletedBox(string clientBatchId, string qrCode)
@@ -493,12 +520,7 @@ namespace ArInventory.Local
             if (!IsReady || string.IsNullOrWhiteSpace(clientBatchId) || string.IsNullOrWhiteSpace(qrCode))
                 return false;
 
-            string identity = GetQrIdentity(qrCode);
-            return db.Table<LocalInventoryRun>()
-                .ToList()
-                .Any(run => run.client_batch_id == clientBatchId &&
-                    System.String.Equals(GetQrIdentity(run.qr_code), identity,
-                        System.StringComparison.OrdinalIgnoreCase));
+            return GetCompletedQrCodes(clientBatchId).Contains(GetQrIdentity(qrCode));
         }
 
         /// <summary>Собирает сводные строки общей проверки из локально сохранённых отчётов.</summary>
@@ -536,7 +558,7 @@ namespace ArInventory.Local
             return result;
         }
 
-        private static string GetQrIdentity(string value)
+        internal static string GetQrIdentity(string value)
         {
             List<string> candidates = ExpandQr(value);
             return candidates.Count > 0 ? candidates[candidates.Count - 1].Trim() : string.Empty;

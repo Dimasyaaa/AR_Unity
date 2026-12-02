@@ -25,6 +25,7 @@ public class VoiceController : MonoBehaviour
     private int restartInFrames = -1;
     // Флаг читается из Unity и Android-потоков, поэтому объявлен volatile.
     private volatile bool microphoneReserved;
+    private volatile bool applicationPaused;
 
     /// <summary>Оставляет в приложении только один постоянный экземпляр компонента.</summary>
     void Awake()
@@ -131,8 +132,25 @@ public class VoiceController : MonoBehaviour
     /// <summary>Запускает очередной цикл распознавания, если микрофон не занят другой функцией.</summary>
     public void StartListening()
     {
-        if (!microphoneReserved && recognizer != null && intent != null)
+        if (!microphoneReserved && !applicationPaused && recognizer != null && intent != null)
             recognizer.Call("startListening", intent);
+    }
+
+    // Нативный сканер QR открывается отдельным Android-экраном. При возврате
+    // слушаем заново, чтобы поздний результат со старого экрана не запустил команду.
+    private void OnApplicationPause(bool paused)
+    {
+        if (applicationPaused == paused) return;
+        lock (queueLock)
+        {
+            applicationPaused = paused;
+            pendingTexts.Clear();
+            restartInFrames = paused || microphoneReserved || recognizer == null ? -1 : 20;
+        }
+#if UNITY_ANDROID && !UNITY_EDITOR
+        if (paused)
+            RunOnUI(() => recognizer?.Call("cancel"));
+#endif
     }
 
     /// <summary>Временно останавливает распознавание для записи отчёта и затем возобновляет его.</summary>
@@ -143,7 +161,7 @@ public class VoiceController : MonoBehaviour
         {
             microphoneReserved = reserved;
             pendingTexts.Clear();
-            restartInFrames = reserved ? -1 : 20;
+            restartInFrames = reserved || applicationPaused ? -1 : 20;
         }
 #if UNITY_ANDROID && !UNITY_EDITOR
         if (reserved)
@@ -160,7 +178,7 @@ public class VoiceController : MonoBehaviour
         {
             lock (queueLock)
             {
-                if (microphoneReserved) return;
+                if (microphoneReserved || applicationPaused) return;
                 pendingTexts.Enqueue(text);
                 restartInFrames = 20; // пауза ~0.3 c перед следующим прослушиванием
             }
@@ -168,7 +186,7 @@ public class VoiceController : MonoBehaviour
         else
         {
             lock (queueLock)
-                if (!microphoneReserved) restartInFrames = 20;
+                if (!microphoneReserved && !applicationPaused) restartInFrames = 20;
         }
     }
 
@@ -177,7 +195,7 @@ public class VoiceController : MonoBehaviour
     {
         lock (queueLock)
         {
-            if (microphoneReserved) return;
+            if (microphoneReserved || applicationPaused) return;
             Debug.LogWarning($"[Voice] Ошибка распознавателя {code}, перезапуск");
             restartInFrames = 30;
         }

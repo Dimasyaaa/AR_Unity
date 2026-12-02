@@ -8,10 +8,10 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Text;
 
-/// <summary>Показывает данные вошедшего пользователя и обрабатывает кнопки главного меню.</summary>
+/// <summary>Показывает выбранный отдел и обрабатывает кнопки главного меню.</summary>
 public class MainMenuManager : MonoBehaviour
 {
-    private const string StartAfterSelectionKey = "ArInventory.StartAfterSelection";
+    private static string batchToResume;
 
     [Header("Элементы меню")]
     [SerializeField] private GameObject instructionsPanel;
@@ -22,32 +22,39 @@ public class MainMenuManager : MonoBehaviour
 
     private bool assignmentRequestInProgress;
 
-    /// <summary>Обновляет подпись пользователя при открытии меню.</summary>
+    public bool IsInstructionsOpen => instructionsPanel != null && instructionsPanel.activeSelf;
+    public bool IsSummaryOpen => batchSummaryPanel != null && batchSummaryPanel.activeSelf;
+
+    private void OnEnable() => VoiceHelpController.VisibilityChanged += RefreshProgressVisibility;
+    private void OnDisable() => VoiceHelpController.VisibilityChanged -= RefreshProgressVisibility;
+
+    /// <summary>Показывает отдел и возобновляет сканирование после подтверждения описи.</summary>
     private void Start()
     {
-        // При запуске без LoginScene создаём базу прямо из главного меню.
+        if (!SessionManager.IsLoggedIn)
+        {
+            batchToResume = null;
+            SceneManager.LoadScene("LoginScene");
+            return;
+        }
+
         LocalDatabase.GetOrCreate();
         LocalClient.GetOrCreate();
 
         if (userInfoText != null)
-        {
-            userInfoText.text = SessionManager.AuthenticationEnabled
-                ? SessionManager.IsLoggedIn
-                    ? $"Пользователь: {SessionManager.FullName}"
-                    : "Пользователь: не авторизован"
-                : "Общий режим — без авторизации";
-        }
+            userInfoText.text = $"Отдел: {SessionManager.DepartmentName}";
 
         if (batchSummaryPanel != null)
             batchSummaryPanel.SetActive(false);
-        RefreshBatchProgress(showCompletedSummary: true);
-
-        // После подтверждения назначения возвращаем пользователя к главному меню и сразу открываем сканер.
-        if (PlayerPrefs.GetInt(StartAfterSelectionKey, 0) == 1)
+        RefreshProgressVisibility();
+        if (batchToResume != null)
         {
-            PlayerPrefs.DeleteKey(StartAfterSelectionKey);
-            StartCoroutine(StartScanWhenLocalDataIsReady());
+            string batchId = batchToResume;
+            batchToResume = null;
+            StartCoroutine(StartScanWhenLocalDataIsReady(batchId));
         }
+        else
+            RefreshBatchProgress(showCompletedSummary: true);
     }
 
     /// <summary>Снимает подписки на события сканера при выгрузке меню.</summary>
@@ -58,7 +65,7 @@ public class MainMenuManager : MonoBehaviour
     }
 
     /// <summary>Подписывается на результат сканирования и запускает QR-сканер.</summary>
-    public void StartQrScan()
+    private void StartQrScan(string batchId)
     {
         if (assignmentRequestInProgress)
             return;
@@ -77,17 +84,22 @@ public class MainMenuManager : MonoBehaviour
 
         assignmentRequestInProgress = true;
         SetBatchMessage("Проверяем назначение инвентаризации…");
-        InventoryApiClient.GetActiveAssignment(this, SessionManager.UserId,
-            assignment =>
+        string departmentCode = SessionManager.DepartmentCode;
+        InventoryApiClient.GetAssignmentOverview(this, departmentCode,
+            overview =>
             {
                 assignmentRequestInProgress = false;
-                var batch = database.SaveAssignedInventoryBatch(
-                    assignment.clientBatchId,
-                    SessionManager.UserId,
-                    System.Array.ConvertAll(assignment.boxes, box => box.qrCode));
+                var batch = database.SaveAssignedInventoryBatch(departmentCode, overview.activeAssignment);
                 if (batch == null)
                 {
-                    SetBatchMessage("Не удалось сохранить назначение. Проверьте локальную базу и повторите.");
+                    SetBatchMessage(overview.activeAssignment == null
+                        ? "Для этого отдела сейчас нет активной описи."
+                        : "Не удалось сохранить опись. Проверьте локальную базу и повторите.");
+                    return;
+                }
+                if (batch.client_batch_id != batchId)
+                {
+                    SetBatchMessage("Активная опись изменилась. Откройте список описей снова.");
                     return;
                 }
 
@@ -104,15 +116,15 @@ public class MainMenuManager : MonoBehaviour
             error =>
             {
                 assignmentRequestInProgress = false;
-                LocalInventoryBatch cached = database.GetActiveInventoryBatch(SessionManager.UserId);
-                if (cached != null && !string.IsNullOrWhiteSpace(cached.assigned_qr_codes))
+                LocalInventoryBatch cached = database.GetActiveInventoryBatch(departmentCode);
+                if (cached?.client_batch_id == batchId && !string.IsNullOrWhiteSpace(cached.assigned_qr_codes))
                 {
                     Debug.LogWarning("[Menu] API недоступен, продолжаем по сохранённому назначению: " + error);
                     BeginQrScanner();
                     return;
                 }
 
-                LocalInventoryBatch latest = database.GetLatestInventoryBatch(SessionManager.UserId);
+                LocalInventoryBatch latest = database.GetLatestInventoryBatch(departmentCode);
                 if (latest != null && latest.status == "completed")
                 {
                     ShowBatchSummary();
@@ -120,23 +132,14 @@ public class MainMenuManager : MonoBehaviour
                     return;
                 }
 
-                SetBatchMessage(SessionManager.AuthenticationEnabled
-                    ? "Нет активного назначения от администратора. Подключитесь к серверу и попросите назначить коробки."
-                    : "Активная опись не найдена. Загрузите и запустите её в панели администратора.");
+                SetBatchMessage("Сервер недоступен. На устройстве нет сохранённой описи этого отдела.");
                 Debug.LogWarning("[Menu] Не удалось получить назначение: " + error);
             });
     }
 
-    /// <summary>Открывает отдельный экран активного назначения и истории сотрудника.</summary>
+    /// <summary>Открывает отдельный экран активной описи и истории отдела.</summary>
     public void OpenInventorySelection()
     {
-        // В общем режиме не показываем экран сотрудника, а сразу открываем сканер описи.
-        if (!SessionManager.AuthenticationEnabled)
-        {
-            StartQrScan();
-            return;
-        }
-
         if (!SessionManager.IsLoggedIn)
         {
             SetBatchMessage("Сначала войдите в систему.");
@@ -147,13 +150,13 @@ public class MainMenuManager : MonoBehaviour
     }
 
     /// <summary>Возвращает приложение в меню и после загрузки продолжает назначенное сканирование.</summary>
-    public static void ResumeAssignedInventoryScan()
+    public static void ResumeAssignedInventoryScan(string batchId)
     {
-        PlayerPrefs.SetInt(StartAfterSelectionKey, 1);
+        batchToResume = batchId;
         SceneManager.LoadScene("StartScene");
     }
 
-    private IEnumerator StartScanWhenLocalDataIsReady()
+    private IEnumerator StartScanWhenLocalDataIsReady(string batchId)
     {
         float deadline = Time.realtimeSinceStartup + 10f;
         while (Time.realtimeSinceStartup < deadline)
@@ -161,7 +164,7 @@ public class MainMenuManager : MonoBehaviour
             LocalDatabase database = LocalDatabase.Instance;
             if (database != null && database.IsReady)
             {
-                StartQrScan();
+                StartQrScan(batchId);
                 yield break;
             }
             yield return null;
@@ -187,7 +190,7 @@ public class MainMenuManager : MonoBehaviour
 
 #if UNITY_EDITOR
         // При повторном запуске теста сразу пропускаем уже проверенные демонстрационные коробки.
-        scanner.SelectNextUncompletedEditorQr(SessionManager.UserId);
+        scanner.SelectNextUncompletedEditorQr(SessionManager.DepartmentCode);
 #endif
 
         StopListeningForQr();
@@ -201,6 +204,7 @@ public class MainMenuManager : MonoBehaviour
     {
         if (instructionsPanel != null)
             instructionsPanel.SetActive(true);
+        RefreshProgressVisibility();
     }
 
     /// <summary>Закрывает панель инструкции.</summary>
@@ -208,6 +212,7 @@ public class MainMenuManager : MonoBehaviour
     {
         if (instructionsPanel != null)
             instructionsPanel.SetActive(false);
+        RefreshProgressVisibility();
     }
 
     /// <summary>Показывает итоговую таблицу последнего завершённого запуска.</summary>
@@ -215,7 +220,7 @@ public class MainMenuManager : MonoBehaviour
     {
         LocalDatabase database = LocalDatabase.Instance;
         LocalInventoryBatch batch = database != null && database.IsReady
-            ? database.GetLatestInventoryBatch(SessionManager.UserId)
+            ? database.GetLatestInventoryBatch(SessionManager.DepartmentCode)
             : null;
         if (batch == null)
         {
@@ -230,6 +235,7 @@ public class MainMenuManager : MonoBehaviour
         }
         if (batchSummaryPanel != null)
             batchSummaryPanel.SetActive(true);
+        RefreshProgressVisibility();
     }
 
     /// <summary>Закрывает итоговую таблицу, оставляя общий прогресс доступным в меню.</summary>
@@ -237,17 +243,22 @@ public class MainMenuManager : MonoBehaviour
     {
         if (batchSummaryPanel != null)
             batchSummaryPanel.SetActive(false);
+        RefreshProgressVisibility();
         RefreshBatchProgress();
     }
 
-    /// <summary>Останавливает Play Mode в редакторе или закрывает приложение на устройстве.</summary>
+    private void RefreshProgressVisibility()
+    {
+        if (batchProgressText != null)
+            batchProgressText.gameObject.SetActive(!IsInstructionsOpen && !IsSummaryOpen && !VoiceHelpController.IsOpen);
+    }
+
+    /// <summary>Закрывает сеанс отдела и возвращает к форме входа.</summary>
     public void ExitApplication()
     {
-#if UNITY_EDITOR
-        UnityEditor.EditorApplication.isPlaying = false;
-#else
-        Application.Quit();
-#endif
+        batchToResume = null;
+        SessionManager.SignOut();
+        SceneManager.LoadScene("LoginScene");
     }
 
     /// <summary>Сохраняет отсканированный QR, записывает событие и открывает AR-сцену.</summary>
@@ -257,7 +268,7 @@ public class MainMenuManager : MonoBehaviour
 
         LocalDatabase database = LocalDatabase.Instance;
         LocalInventoryBatch batch = database != null && database.IsReady
-            ? database.GetActiveInventoryBatch(SessionManager.UserId)
+            ? database.GetActiveInventoryBatch(SessionManager.DepartmentCode)
             : null;
         if (batch == null)
         {
@@ -273,14 +284,14 @@ public class MainMenuManager : MonoBehaviour
 
         if (database.HasCompletedBox(batch.client_batch_id, qrData))
         {
-            ShowQrRejection($"Коробка «{qrData}» уже проверена. Отсканируйте следующую назначенную коробку.");
+            ShowQrRejection($"Позиция с QR-кодом «{qrData}» уже проверена. Отсканируйте следующую позицию из описи.");
             return;
         }
 
         int completed = database.GetCompletedBoxCount(batch.client_batch_id);
         if (completed >= batch.expected_box_count)
         {
-            SetBatchMessage("Все коробки проверены. Откройте итоговую таблицу.");
+            SetBatchMessage("Все позиции МТР проверены. Откройте итоговую таблицу.");
             StopListeningForQr();
             ShowBatchSummary();
             return;
@@ -323,20 +334,20 @@ public class MainMenuManager : MonoBehaviour
         if (database == null || !database.IsReady)
             return;
 
-        LocalInventoryBatch active = database.GetActiveInventoryBatch(SessionManager.UserId);
+        LocalInventoryBatch active = database.GetActiveInventoryBatch(SessionManager.DepartmentCode);
         if (active != null)
         {
             int completed = database.GetCompletedBoxCount(active.client_batch_id);
             int remaining = Mathf.Max(0, active.expected_box_count - completed);
-            SetBatchMessage($"Активная инвентаризация: проверено {completed} / {active.expected_box_count} · осталось {remaining}");
+            SetBatchMessage($"Проверено позиций МТР: {completed} из {active.expected_box_count} · осталось {remaining}");
             return;
         }
 
-        LocalInventoryBatch latest = database.GetLatestInventoryBatch(SessionManager.UserId);
+        LocalInventoryBatch latest = database.GetLatestInventoryBatch(SessionManager.DepartmentCode);
         if (latest != null && latest.status == "completed")
         {
             int completed = database.GetCompletedBoxCount(latest.client_batch_id);
-            SetBatchMessage($"Общая инвентаризация завершена: {completed} / {latest.expected_box_count} коробок.");
+            SetBatchMessage($"Инвентаризация завершена: проверено {completed} из {latest.expected_box_count} позиций МТР.");
             if (showCompletedSummary && batchSummaryPanel != null)
                 ShowBatchSummary();
         }
@@ -352,9 +363,7 @@ public class MainMenuManager : MonoBehaviour
 
         if (userInfoText != null)
             userInfoText.text = SessionManager.IsLoggedIn
-                ? SessionManager.AuthenticationEnabled
-                    ? $"Пользователь: {SessionManager.FullName}\n{text}"
-                    : $"Общий терминал\n{text}"
+                ? $"Отдел: {SessionManager.DepartmentName}\n{text}"
                 : text;
     }
 
@@ -365,8 +374,8 @@ public class MainMenuManager : MonoBehaviour
         var summary = new StringBuilder();
         int completedBoxes = LocalDatabase.Instance.GetCompletedBoxCount(batch.client_batch_id);
         summary.AppendLine("<size=34><b>Итоги инвентаризации</b></size>");
-        summary.AppendLine($"<size=22><color=#34C88A>Проверено коробок: {completedBoxes} из {batch.expected_box_count}</color></size>");
-        summary.AppendLine("<size=20><color=#8FA5C3>Позиции сгруппированы по коробкам. Учётное и фактическое количество указаны отдельно.</color></size>\n");
+        summary.AppendLine($"<size=22><color=#34C88A>Проверено позиций МТР: {completedBoxes} из {batch.expected_box_count}</color></size>");
+        summary.AppendLine("<size=20><color=#8FA5C3>Учётное и фактическое количество указаны отдельно.</color></size>\n");
 
         int boxNumber = 0;
         string previousQr = null;

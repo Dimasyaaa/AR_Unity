@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Text;
 using ArInventory.Local;
@@ -8,21 +9,19 @@ using UnityEngine;
 using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 
-/// <summary>Показывает сотруднику назначение и историю перед началом сканирования коробок.</summary>
+/// <summary>Показывает активную опись и историю выбранного отдела.</summary>
 public sealed class InventorySelectionController : MonoBehaviour
 {
-    private const string StartAfterSelectionKey = "ArInventory.StartAfterSelection";
     private const int VisibleHistoryEntries = 5;
+    private const string NoAssignment = "<b>Активная опись</b>\n\nДля этого отдела пока нет активной описи.";
 
     [Header("Компоненты должны быть размещены в сцене Unity")]
     [SerializeField] private TMP_Text statusText;
     [SerializeField] private TMP_Text assignmentText;
     [SerializeField] private TMP_Text historyText;
     [SerializeField] private Button startButton;
-    [SerializeField] private Button backButton;
 
-    private InventoryAssignmentResponse activeAssignment;
-    private bool requestInProgress;
+    private string selectedBatchId;
     private string latestStatus = string.Empty;
 
     /// <summary>Экран выбора, доступный голосовому маршрутизатору.</summary>
@@ -31,17 +30,7 @@ public sealed class InventorySelectionController : MonoBehaviour
     /// <summary>Показывает, что в строке состояния сейчас выведена голосовая справка.</summary>
     public bool IsVoiceHelpVisible { get; private set; }
 
-    private void Awake()
-    {
-        Instance = this;
-
-        // Имена объектов — договорённость сцены, визуальные элементы создаются в редакторе Unity.
-        statusText ??= FindComponent<TMP_Text>("StatusText");
-        assignmentText ??= FindComponent<TMP_Text>("AssignmentText");
-        historyText ??= FindComponent<TMP_Text>("HistoryText");
-        startButton ??= FindComponent<Button>("StartInventoryButton");
-        backButton ??= FindComponent<Button>("BackToMenuButton");
-    }
+    private void Awake() => Instance = this;
 
     private void OnDestroy()
     {
@@ -49,90 +38,86 @@ public sealed class InventorySelectionController : MonoBehaviour
             Instance = null;
     }
 
-    private void Start()
+    private IEnumerator Start()
     {
-        LocalClient.GetOrCreate();
-        if (startButton != null) startButton.onClick.AddListener(StartAssignedInventory);
-        if (backButton != null) backButton.onClick.AddListener(ReturnToMenu);
-
+        SetStartAvailable(null);
         if (!SessionManager.IsLoggedIn)
         {
-            SetStatus("Сначала войдите в систему.");
-            SetStartAvailable(false);
-            return;
+            SceneManager.LoadScene("LoginScene");
+            yield break;
         }
 
-        SetStatus("Загружаем назначение и историю…");
-        requestInProgress = true;
-        InventoryApiClient.GetAssignmentOverview(this, SessionManager.UserId, ShowOverview, ShowOfflineData);
+        SetStatus($"{SessionManager.DepartmentName} · Загружаем описи…");
+        LocalDatabase database = LocalDatabase.GetOrCreate();
+        float deadline = Time.realtimeSinceStartup + 10f;
+        while (!database.IsReady && Time.realtimeSinceStartup < deadline)
+            yield return null;
+        if (!database.IsReady)
+        {
+            SetStatus("Локальная база не готова. Вернитесь в меню и откройте описи снова.");
+            yield break;
+        }
+
+        InventoryApiClient.GetAssignmentOverview(this, SessionManager.DepartmentCode, ShowOverview, ShowOfflineData);
     }
 
     private void ShowOverview(InventoryAssignmentOverviewResponse overview)
     {
-        requestInProgress = false;
-        activeAssignment = overview?.activeAssignment;
-
+        InventoryAssignmentResponse activeAssignment = overview.activeAssignment;
         LocalDatabase database = LocalDatabase.Instance;
-        if (database != null && database.IsReady && activeAssignment != null)
-        {
-            var localBatch = database.SaveAssignedInventoryBatch(
-                activeAssignment.clientBatchId,
-                SessionManager.UserId,
-                Array.ConvertAll(activeAssignment.boxes, box => box.qrCode));
-            if (localBatch == null)
-                SetStatus("Назначение загружено, но не удалось сохранить его для работы без сети.");
-            else
-                SetStatus("Данные синхронизированы с сервером.");
-        }
-        else if (activeAssignment == null)
-            SetStatus("Новых назначений пока нет.");
+        LocalInventoryBatch localBatch = database.SaveAssignedInventoryBatch(SessionManager.DepartmentCode, activeAssignment);
+        SetStatus(activeAssignment != null && localBatch == null
+            ? "Не удалось сохранить опись для работы без сети."
+            : $"{SessionManager.DepartmentName} · Данные загружены");
 
         assignmentText.text = activeAssignment == null
-            ? "<b>Активное назначение</b>\n\nАдминистратор пока не назначил вам инвентаризацию коробок."
-            : FormatAssignment(activeAssignment);
-        historyText.text = FormatHistory(overview?.history);
-        SetStartAvailable(activeAssignment != null);
+            ? NoAssignment
+            : FormatAssignment(activeAssignment, database);
+        historyText.text = FormatHistory(overview.history);
+        SetStartAvailable(localBatch?.status == "in_progress" ? localBatch.client_batch_id : null);
+        if (localBatch?.status == "completed")
+            SetStatus($"{SessionManager.DepartmentName} · Все позиции проверены. Отправьте сохранённые результаты через «Синхронизировать».");
     }
 
     private void ShowOfflineData(string error)
     {
-        requestInProgress = false;
         LocalDatabase database = LocalDatabase.Instance;
         List<LocalInventoryBatch> completedBatches = database != null && database.IsReady
-            ? database.GetCompletedInventoryBatches(SessionManager.UserId, VisibleHistoryEntries)
+            ? database.GetCompletedInventoryBatches(SessionManager.DepartmentCode, VisibleHistoryEntries)
             : new List<LocalInventoryBatch>();
         if (historyText != null)
             historyText.text = FormatLocalHistory(completedBatches, database);
 
         LocalInventoryBatch cached = database != null && database.IsReady
-            ? database.GetActiveInventoryBatch(SessionManager.UserId)
+            ? database.GetActiveInventoryBatch(SessionManager.DepartmentCode)
             : null;
 
         if (cached != null && !string.IsNullOrWhiteSpace(cached.assigned_qr_codes))
         {
             string[] qrCodes = cached.assigned_qr_codes.Split(new[] { '|', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries);
-            activeAssignment = new InventoryAssignmentResponse
+            var activeAssignment = new InventoryAssignmentResponse
             {
                 success = true,
                 clientBatchId = cached.client_batch_id,
+                title = cached.title,
                 expectedBoxCount = cached.expected_box_count,
                 status = cached.status,
-                boxes = Array.ConvertAll(qrCodes, code => new InventoryAssignedBox { qrCode = code.Trim(), title = code.Trim() })
+                boxes = Array.ConvertAll(qrCodes, code => new InventoryAssignedBox
+                {
+                    qrCode = code.Trim(),
+                    title = database.FindCabinetByQr(code.Trim())?.title
+                })
             };
-            assignmentText.text = FormatAssignment(activeAssignment);
-            SetStatus("Сервер недоступен. Используется сохранённое назначение.");
-            SetStartAvailable(true);
+            assignmentText.text = FormatAssignment(activeAssignment, database);
+            SetStatus($"{SessionManager.DepartmentName} · Без сети. Открыта сохранённая опись.");
+            SetStartAvailable(database.GetCompletedBoxCount(cached.client_batch_id) < cached.expected_box_count
+                ? cached.client_batch_id : null);
             return;
         }
 
-        LocalInventoryBatch latest = database != null && database.IsReady
-            ? database.GetLatestInventoryBatch(SessionManager.UserId)
-            : null;
-        assignmentText.text = "<b>Активное назначение</b>\n\nАдминистратор пока не назначил вам инвентаризацию коробок.";
-        if (historyText != null && completedBatches.Count == 0 && latest != null && latest.status == "completed")
-            historyText.text = FormatLocalHistory(new List<LocalInventoryBatch> { latest }, database);
-        SetStatus("Нет подключения к серверу и сохранённого активного назначения.");
-        SetStartAvailable(false);
+        assignmentText.text = "<b>Активная опись</b>\n\nНа устройстве нет сохранённой описи этого отдела.";
+        SetStatus($"{SessionManager.DepartmentName} · Сервер недоступен");
+        SetStartAvailable(null);
         Debug.LogWarning("[Выбор инвентаризации] Не удалось загрузить данные: " + error);
     }
 
@@ -155,27 +140,31 @@ public sealed class InventorySelectionController : MonoBehaviour
                 : completed.ToLocalTime().ToString("dd.MM.yyyy HH:mm");
             int completedBoxes = database != null ? database.GetCompletedBoxCount(batch.client_batch_id) : 0;
             text.AppendLine($"<color=#1676B8><b>{index + 1:00}</b></color>  {date}");
-            text.AppendLine($"     Коробки: {completedBoxes} из {batch.expected_box_count}\n");
+            if (!string.IsNullOrWhiteSpace(batch.title)) text.AppendLine(Escape(batch.title));
+            text.AppendLine($"     Позиций: {completedBoxes} из {batch.expected_box_count}\n");
         }
 
         return text.ToString();
     }
 
-    private void StartAssignedInventory()
+    public void StartAssignedInventory()
     {
-        if (requestInProgress || activeAssignment == null) return;
-        PlayerPrefs.SetInt(StartAfterSelectionKey, 1);
+        if (selectedBatchId == null || !SessionManager.IsLoggedIn) return;
+
+        string batchId = selectedBatchId;
+        SetStartAvailable(null);
+        MainMenuManager.ResumeAssignedInventoryScan(batchId);
+    }
+
+    public void ReturnToMenu()
+    {
         SceneManager.LoadScene("StartScene");
     }
 
-    private void ReturnToMenu()
+    private void SetStartAvailable(string batchId)
     {
-        SceneManager.LoadScene("StartScene");
-    }
-
-    private void SetStartAvailable(bool available)
-    {
-        if (startButton != null) startButton.interactable = available && !requestInProgress;
+        selectedBatchId = batchId;
+        startButton.interactable = batchId != null;
     }
 
     private void SetStatus(string message)
@@ -207,17 +196,20 @@ public sealed class InventorySelectionController : MonoBehaviour
             statusText.text = latestStatus;
     }
 
-    private static string FormatAssignment(InventoryAssignmentResponse assignment)
+    private static string FormatAssignment(InventoryAssignmentResponse assignment, LocalDatabase database)
     {
         var text = new StringBuilder();
-        text.AppendLine("<b>Активное назначение</b>");
-        text.AppendLine($"Проверить коробок: {assignment.expectedBoxCount}");
+        text.AppendLine("<b>Активная опись</b>");
+        if (!string.IsNullOrWhiteSpace(assignment.title)) text.AppendLine(Escape(assignment.title));
+        var completed = database.GetCompletedQrCodes(assignment.clientBatchId);
+        text.AppendLine($"Проверено позиций: {completed.Count} из {assignment.expectedBoxCount}");
         text.AppendLine();
         for (int index = 0; index < assignment.boxes.Length; index++)
         {
             InventoryAssignedBox box = assignment.boxes[index];
             string title = string.IsNullOrWhiteSpace(box.title) ? box.qrCode : box.title;
-            text.AppendLine($"<color=#1676B8><b>{index + 1}.</b></color> {Escape(title)}  <color=#7B8CA3>QR: {Escape(box.qrCode)}</color>");
+            bool done = box.completed || completed.Contains(LocalDatabase.GetQrIdentity(box.qrCode));
+            text.AppendLine($"<color=#72B7F2><b>{index + 1}.</b></color> {Escape(title)}  <color=#AAB8CB>QR: {Escape(box.qrCode)}</color>{(done ? " · проверено" : "")}");
         }
         return text.ToString();
     }
@@ -236,7 +228,8 @@ public sealed class InventorySelectionController : MonoBehaviour
             DateTime.TryParse(entry.completedAt, out DateTime completed);
             string date = completed == default ? "Дата не указана" : completed.ToLocalTime().ToString("dd.MM.yyyy HH:mm");
             text.AppendLine($"<color=#1676B8><b>{index + 1:00}</b></color>  {date}");
-            text.AppendLine($"     Коробки: {entry.completedBoxCount} из {entry.expectedBoxCount}\n");
+            if (!string.IsNullOrWhiteSpace(entry.title)) text.AppendLine(Escape(entry.title));
+            text.AppendLine($"     Позиций: {entry.completedBoxCount} из {entry.expectedBoxCount}\n");
         }
 
         if (history.Length > visibleCount)
@@ -250,11 +243,4 @@ public sealed class InventorySelectionController : MonoBehaviour
         return (value ?? string.Empty).Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
     }
 
-    private T FindComponent<T>(string objectName) where T : Component
-    {
-        foreach (T component in GetComponentsInChildren<T>(true))
-            if (component.gameObject.name == objectName)
-                return component;
-        return null;
-    }
 }

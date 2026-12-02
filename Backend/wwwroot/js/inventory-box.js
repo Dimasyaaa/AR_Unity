@@ -92,13 +92,26 @@ function readInventoryItemRows() {
 }
 
 // Загружает список QR-кодов и связанные с ними позиции материальных ценностей.
-async function loadInventoryBoxes() {
+let materialListRequest;
+
+async function fetchInventoryBoxes(batchId = '', signal) {
+  const query = batchId ? `?batchId=${encodeURIComponent(batchId)}` : '';
+  const response = await fetch(`${API}/api/admin/inventory/boxes${query}`, { signal });
+  if (!response.ok) throw new Error('Сервер не вернул список позиций МТР');
+  return response.json();
+}
+
+async function loadInventoryBoxes(refreshFilter = true) {
+  const select = document.getElementById('materials-inventory-filter');
+  materialListRequest?.abort();
+  const request = new AbortController();
+  materialListRequest = request;
   try {
-    const response = await fetch(`${API}/api/admin/inventory/boxes`);
-    if (!response.ok) throw new Error('Сервер не вернул список позиций МТР');
-    inventoryBoxes = await response.json();
+    if (refreshFilter) await loadInventoryFilter(select, request.signal);
+    inventoryBoxes = await fetchInventoryBoxes(select.value, request.signal);
     renderInventoryBoxes();
   } catch (error) {
+    if (error.name === 'AbortError') return;
     const tbody = document.getElementById('inventory-boxes-body');
     if (tbody) tbody.innerHTML = `<tr><td colspan="6" class="empty">Не удалось загрузить список: ${escapeHtml(error.message)}.</td></tr>`;
     toast('Не удалось загрузить позиции: ' + error.message, 'error');
@@ -134,8 +147,7 @@ function renderInventoryBoxes() {
 // Предлагает QR-коды, для которых ещё не настроены дополнительные данные.
 async function openNewInventoryBox() {
   try {
-    await loadInventoryBoxes();
-    const available = inventoryBoxes.filter(item => !item.boxId);
+    const available = (await fetchInventoryBoxes()).filter(item => !item.boxId);
     const select = document.getElementById('new-inventory-qr');
     select.innerHTML = available.map(item => `<option value="${Number(item.qrCodeId)}">${escapeHtml(item.qrCode)}${item.objectName ? ` — ${escapeHtml(item.objectName)}` : ''}</option>`).join('');
     if (!available.length) {
@@ -340,6 +352,7 @@ window.addInventoryItemRow = addInventoryItemRow;
 window.loadInventoryFormOptions = loadInventoryFormOptions;
 
 document.getElementById('search-inventory')?.addEventListener('input', renderInventoryBoxes);
+document.getElementById('materials-inventory-filter')?.addEventListener('change', () => loadInventoryBoxes(false));
 document.getElementById('inventory-items-body')?.addEventListener('click', event => {
   const removeButton = event.target.closest('[data-remove-inventory-item]');
   if (removeButton) removeButton.closest('[data-inventory-item]')?.remove();

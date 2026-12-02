@@ -9,6 +9,7 @@ public static class ARCardModeSelector
 {
     // Ссылка нужна, чтобы перед показом нового окна закрыть предыдущее.
     private static GameObject dialog;
+    internal static Transform ActiveDialog => dialog != null ? dialog.transform : null;
 
     // Список открытых экранных карточек нужен для ограничения числа окон и поиска дубликатов.
     private static readonly List<GameObject> overlays = new();
@@ -41,7 +42,7 @@ public static class ARCardModeSelector
         dialog = new GameObject("ARCardModeDialog", typeof(Canvas), typeof(CanvasScaler), typeof(GraphicRaycaster));
         var canvas = dialog.GetComponent<Canvas>();
         canvas.renderMode = RenderMode.ScreenSpaceOverlay;
-        canvas.sortingOrder = 9000;
+        canvas.sortingOrder = 9050;
         ConfigureScaler(dialog.GetComponent<CanvasScaler>());
 
         var dim = NewRect("Dim", dialog.transform);

@@ -218,23 +218,21 @@ namespace ArInventory.Local
                          !string.IsNullOrEmpty(dto.photoBase64));
                     if (dto != null && dto.clientRunId == run.client_run_id &&
                         hasPhotos)
+                    {
+                        // Старая общая опись могла получить отдел после записи отчёта.
+                        if (dto.userId == 0 && string.IsNullOrEmpty(dto.departmentCode))
+                            dto.departmentCode = database.FindInventoryBatch(run.client_batch_id)?.department_code;
                         return true;
+                    }
                 }
                 catch (ArgumentException) { }
                 error = "Не удалось прочитать сохранённый отчёт с вложениями.";
                 return false;
             }
 
-            if (run.user_id < 0 || (run.user_id == 0 && SessionManager.AuthenticationEnabled))
+            if (run.user_id < 0)
             {
-                error = "Для проверки не указан пользователь; включён режим с авторизацией.";
-                return false;
-            }
-
-            if (run.user_id > 0 &&
-                database.Connection.Table<LocalUser>().FirstOrDefault(user => user.id == run.user_id) == null)
-            {
-                error = "Сотрудник старой проверки отсутствует в актуальной локальной базе.";
+                error = "Для проверки сохранён некорректный идентификатор.";
                 return false;
             }
 
@@ -300,6 +298,7 @@ namespace ArInventory.Local
 
             dto = new InventoryRunSyncDto
             {
+                departmentCode = run.user_id == 0 ? database.FindInventoryBatch(run.client_batch_id)?.department_code : null,
                 clientRunId = run.client_run_id,
                 clientBatchId = string.IsNullOrWhiteSpace(run.client_batch_id) ? null : run.client_batch_id,
                 expectedBoxCount = run.expected_box_count,
@@ -358,6 +357,7 @@ namespace ArInventory.Local
     [Serializable]
     public class InventoryRunSyncDto
     {
+        public string departmentCode;
         public string clientRunId;
         public string clientBatchId;
         public int expectedBoxCount;

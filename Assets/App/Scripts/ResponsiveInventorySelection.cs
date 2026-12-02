@@ -54,7 +54,7 @@ public sealed class ResponsiveInventorySelection : MonoBehaviour
 
         if (portrait)
         {
-            SetRect("ScreenTitle", .06f, .94f, .89f, .97f, safeMin, safeMax);
+            SetRect("ScreenTitle", .06f, .86f, .89f, .97f, safeMin, safeMax);
             SetRect("StatusText", .07f, .93f, .81f, .875f, safeMin, safeMax);
             SetRect("AssignmentScroll", .045f, .955f, .415f, .79f, safeMin, safeMax);
             SetRect("HistoryScroll", .045f, .955f, .185f, .395f, safeMin, safeMax);
@@ -63,7 +63,7 @@ public sealed class ResponsiveInventorySelection : MonoBehaviour
         }
         else
         {
-            SetRect("ScreenTitle", .08f, .92f, .89f, .97f, safeMin, safeMax);
+            SetRect("ScreenTitle", .12f, .88f, .89f, .97f, safeMin, safeMax);
             SetRect("StatusText", .08f, .92f, .81f, .875f, safeMin, safeMax);
             SetRect("AssignmentScroll", .045f, .575f, .22f, .79f, safeMin, safeMax);
             SetRect("HistoryScroll", .605f, .955f, .22f, .79f, safeMin, safeMax);
@@ -71,6 +71,7 @@ public sealed class ResponsiveInventorySelection : MonoBehaviour
             SetRect("BackToMenuButton", .515f, .91f, .075f, .16f, safeMin, safeMax);
         }
 
+        SetRect("HelpButton", portrait ? .88f : .91f, .97f, .90f, .965f, safeMin, safeMax);
         ConfigureText("ScreenTitle", 26f, 48f, TextAlignmentOptions.Center, TextOverflowModes.Ellipsis);
         ConfigureText("StatusText", 14f, 24f, TextAlignmentOptions.Center, TextOverflowModes.Ellipsis);
         ConfigureText("AssignmentText", 14f, 25f, TextAlignmentOptions.TopLeft, TextOverflowModes.Overflow);

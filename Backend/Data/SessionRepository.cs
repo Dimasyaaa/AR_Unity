@@ -9,10 +9,8 @@ namespace Backend.Data;
 /// <summary>
 /// Слой доступа к таблице "inventory_sessions" (журнал событий).
 /// Сюда перенесена логика из эндпоинтов:
-/// - POST /api/auth/login (запись входа)
-/// - POST /api/scans (запись сканирования и проверка дубликатов)
 /// - GET/DELETE /api/admin/sessions (просмотр и очистка журнала)
-/// - POST /api/sync/sessions (офлайн-синхронизация с телефона)
+/// - POST /api/sync/sessions (приём событий из старых локальных журналов)
 /// </summary>
 public class SessionRepository
 {
@@ -21,44 +19,8 @@ public class SessionRepository
     public SessionRepository(NpgsqlDataSource dataSource) => _dataSource = dataSource;
 
     /// <summary>
-    /// Запись события в журнал (используется при логине и сканировании).
-    /// </summary>
-    public async Task<long> LogSessionAsync(long userId, string action, string comment, long? qrCodeId = null)
-    {
-        await using var conn = await _dataSource.OpenConnectionAsync();
-        await using var cmd = new NpgsqlCommand(@"
-            INSERT INTO inventory_sessions (user_id, qr_code_id, action, comment)
-            VALUES (@userId, @qrId, @action, @comment)
-            RETURNING id", conn);
-
-        cmd.Parameters.AddWithValue("@userId", userId);
-        cmd.Parameters.AddWithValue("@qrId", qrCodeId ?? (object)DBNull.Value);
-        cmd.Parameters.AddWithValue("@action", action);
-        cmd.Parameters.AddWithValue("@comment", comment);
-
-        return (long)(await cmd.ExecuteScalarAsync())!;
-    }
-
-    /// <summary>
-    /// Проверка, сканировал ли уже этот пользователь этот конкретный QR-код.
-    /// Используется в POST /api/scans для пометки "duplicate".
-    /// </summary>
-    public async Task<bool> HasScanSessionAsync(long userId, long qrCodeId)
-    {
-        await using var conn = await _dataSource.OpenConnectionAsync();
-        await using var cmd = new NpgsqlCommand(@"
-            SELECT 1 FROM inventory_sessions 
-            WHERE user_id = @userId AND qr_code_id = @qrCodeId AND action = 'scan'", conn);
-        
-        cmd.Parameters.AddWithValue("@userId", userId);
-        cmd.Parameters.AddWithValue("@qrCodeId", qrCodeId);
-
-        return await cmd.ExecuteScalarAsync() != null;
-    }
-
-    /// <summary>
     /// Получение последних 500 записей журнала для админки (GET /api/admin/sessions).
-    /// Включает JOIN с users и LEFT JOIN с qr_codes для отображения имен, а не только ID.
+    /// Показывает отдел, QR-код и описание события.
     /// </summary>
     public async Task<List<object>> GetSessionsAsync()
     {
@@ -66,10 +28,11 @@ public class SessionRepository
         await using var cmd = new NpgsqlCommand(@"
             SELECT 
                 s.id, s.action, s.action_time, s.comment, 
-                COALESCE(u.full_name, 'Общий терминал'), COALESCE(u.department, ''),
+                COALESCE(d.name, u.department, ''),
                 q.code, q.object_name
             FROM inventory_sessions s
-            LEFT JOIN users u ON u.id = s.user_id
+            LEFT JOIN departments d ON d.code = s.department_code
+            LEFT JOIN inventory_archive.users u ON u.id = s.legacy_user_id
             LEFT JOIN qr_codes q ON q.id = s.qr_code_id
             ORDER BY s.action_time DESC
             LIMIT 500", conn);
@@ -84,10 +47,9 @@ public class SessionRepository
                 action = reader.GetString(1),
                 actionTime = reader.GetDateTime(2),
                 comment = reader.IsDBNull(3) ? null : reader.GetString(3),
-                userFullName = reader.GetString(4),
-                userDepartment = reader.GetString(5),
-                qrCode = reader.IsDBNull(6) ? null : reader.GetString(6),
-                qrObjectName = reader.IsDBNull(7) ? null : reader.GetString(7)
+                department = reader.GetString(4),
+                qrCode = reader.IsDBNull(5) ? null : reader.GetString(5),
+                qrObjectName = reader.IsDBNull(6) ? null : reader.GetString(6)
             });
         }
         return sessions;
@@ -139,7 +101,7 @@ public class SessionRepository
             if (!string.IsNullOrWhiteSpace(s.fullName) && !string.IsNullOrWhiteSpace(s.department))
             {
                 await using var ucmd = new NpgsqlCommand(@"
-                    SELECT id FROM users
+                    SELECT id FROM inventory_archive.users
                     WHERE lower(full_name) = lower(@fn) AND lower(department) = lower(@dep)", conn);
                 ucmd.Parameters.AddWithValue("@fn", s.fullName.Trim());
                 ucmd.Parameters.AddWithValue("@dep", s.department.Trim());
@@ -151,7 +113,7 @@ public class SessionRepository
             // 2) Запасной вариант — по id
             if (userId == 0)
             {
-                await using var ucmd2 = new NpgsqlCommand("SELECT id FROM users WHERE id = @id", conn);
+                await using var ucmd2 = new NpgsqlCommand("SELECT id FROM inventory_archive.users WHERE id = @id", conn);
                 ucmd2.Parameters.AddWithValue("@id", s.userId);
                 var r2 = await ucmd2.ExecuteScalarAsync();
                 
@@ -188,11 +150,11 @@ public class SessionRepository
 
             // Вставка с защитой от дубликатов (идемпотентность)
             await using var cmd = new NpgsqlCommand(@"
-                INSERT INTO inventory_sessions (user_id, qr_code_id, action, comment, action_time)
+                INSERT INTO inventory_sessions (legacy_user_id, qr_code_id, action, comment, action_time)
                 SELECT @userId, @qrId, @action, @comment, @time
                 WHERE NOT EXISTS (
                     SELECT 1 FROM inventory_sessions existing
-                    WHERE existing.user_id = @userId
+                    WHERE existing.legacy_user_id = @userId
                       AND existing.qr_code_id IS NOT DISTINCT FROM @qrId
                       AND existing.action = @action
                       AND existing.comment IS NOT DISTINCT FROM @comment

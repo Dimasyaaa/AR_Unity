@@ -17,21 +17,25 @@ public sealed class BoxRepository
 
     /// <summary>Находит активную коробку по QR-коду или его последнему сегменту.</summary>
     public async Task<(long boxId, long qrCodeId, string title, string code, bool hasPhoto, string contentType)?>
-        FindByQrCodeAsync(string qrCode)
+        FindByQrCodeAsync(string qrCode, Guid? clientBatchId = null)
     {
         await using var connection = await _dataSource.OpenConnectionAsync();
         await using var command = new NpgsqlCommand(@"
-            SELECT box.id, qr.id, box.title, qr.code,
-                   EXISTS (SELECT 1 FROM box_photos photo WHERE photo.box_id = box.id),
-                   COALESCE((SELECT photo.content_type FROM box_photos photo
-                             WHERE photo.box_id = box.id ORDER BY photo.page_number LIMIT 1), 'image/jpeg')
-            FROM boxes box
+            SELECT box.id, qr.id, COALESCE(assigned.position_data->>'itemName', box.title), qr.code,
+                   EXISTS (SELECT 1 FROM material_photos photo WHERE photo.material_id = box.id),
+                   COALESCE((SELECT photo.content_type FROM material_photos photo
+                             WHERE photo.material_id = box.id ORDER BY photo.page_number LIMIT 1), 'image/jpeg')
+            FROM materials box
             JOIN qr_codes qr ON qr.id = box.qr_code_id
+            LEFT JOIN inventory_batches batch ON batch.client_batch_id = @clientBatchId
+            LEFT JOIN inventory_batch_materials assigned ON assigned.inventory_batch_id = batch.id
+                AND assigned.qr_code_id = qr.id
             WHERE qr.code = ANY(@codes) AND qr.is_active = TRUE AND box.is_active = TRUE
             LIMIT 1", connection);
 
         var codes = command.Parameters.AddWithValue("codes", Helpers.QrHelper.ExpandQr(qrCode).ToArray());
         codes.NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text;
+        command.Parameters.Add("clientBatchId", NpgsqlDbType.Uuid).Value = (object?)clientBatchId ?? DBNull.Value;
 
         await using var reader = await command.ExecuteReaderAsync();
         if (!await reader.ReadAsync()) return null;
@@ -40,18 +44,31 @@ public sealed class BoxRepository
     }
 
     /// <summary>Возвращает активные строки перечня содержимого коробки.</summary>
-    public async Task<List<object>> GetChecklistItemsAsync(long boxId)
+    public async Task<List<object>> GetChecklistItemsAsync(long boxId, Guid? clientBatchId = null)
     {
         await using var connection = await _dataSource.OpenConnectionAsync();
         await using var command = new NpgsqlCommand(@"
-            SELECT id, name, COALESCE(description, ''), sort_order, expected_quantity, model_type,
-                   COALESCE(structural_division, ''), COALESCE(warehouse, ''),
-                   COALESCE(ens_code, ''), COALESCE(account_code, ''), COALESCE(mol, ''),
-                   COALESCE(storage_location, ''), COALESCE(unit, '')
-            FROM box_items
-            WHERE box_id = @boxId AND is_active = TRUE
-            ORDER BY sort_order, id", connection);
+            SELECT item.id, COALESCE(position_data->>'itemName', item.name), COALESCE(item.description, ''),
+                   item.sort_order, COALESCE((position_data->>'accountingQuantity')::INT, item.expected_quantity),
+                   item.model_type,
+                   COALESCE(position_data->>'structuralDivision', item.structural_division, ''),
+                   COALESCE(position_data->>'warehouse', item.warehouse, ''),
+                   COALESCE(position_data->>'ensCode', item.ens_code, ''),
+                   COALESCE(position_data->>'accountCode', item.account_code, ''),
+                   COALESCE(position_data->>'mol', item.mol, ''),
+                   COALESCE(position_data->>'storageLocation', item.storage_location, ''),
+                   COALESCE(position_data->>'unit', item.unit, '')
+            FROM material_items item
+            JOIN materials material ON material.id = item.material_id
+            LEFT JOIN inventory_batches batch ON batch.client_batch_id = @clientBatchId
+            LEFT JOIN inventory_batch_materials assigned
+                ON assigned.inventory_batch_id = batch.id AND assigned.qr_code_id = material.qr_code_id
+            WHERE item.material_id = @boxId
+              AND CASE WHEN position_data IS NULL THEN item.is_active
+                       ELSE item.id = (position_data->>'itemId')::BIGINT END
+            ORDER BY item.sort_order, item.id", connection);
         command.Parameters.AddWithValue("boxId", boxId);
+        command.Parameters.Add("clientBatchId", NpgsqlDbType.Uuid).Value = (object?)clientBatchId ?? DBNull.Value;
 
         var items = new List<object>();
         await using var reader = await command.ExecuteReaderAsync();
@@ -83,8 +100,8 @@ public sealed class BoxRepository
         await using var connection = await _dataSource.OpenConnectionAsync();
         await using var command = new NpgsqlCommand(@"
             SELECT page_number, caption, content_type
-            FROM box_photos
-            WHERE box_id = @boxId
+            FROM material_photos
+            WHERE material_id = @boxId
             ORDER BY page_number", connection);
         command.Parameters.AddWithValue("boxId", boxId);
 
@@ -110,9 +127,9 @@ public sealed class BoxRepository
         await using var connection = await _dataSource.OpenConnectionAsync();
         await using var command = new NpgsqlCommand(@"
             SELECT photo.image_data, photo.content_type
-            FROM boxes box
+            FROM materials box
             JOIN qr_codes qr ON qr.id = box.qr_code_id
-            JOIN box_photos photo ON photo.box_id = box.id AND photo.page_number = @page
+            JOIN material_photos photo ON photo.material_id = box.id AND photo.page_number = @page
             WHERE qr.code = ANY(@codes) AND qr.is_active = TRUE AND box.is_active = TRUE
             LIMIT 1", connection);
 
@@ -130,7 +147,7 @@ public sealed class BoxRepository
     {
         await using var connection = await _dataSource.OpenConnectionAsync();
         await using var command = new NpgsqlCommand(
-            "SELECT model_data IS NOT NULL FROM boxes WHERE id = @boxId", connection);
+            "SELECT model_data IS NOT NULL FROM materials WHERE id = @boxId", connection);
         command.Parameters.AddWithValue("boxId", boxId);
         return (bool)(await command.ExecuteScalarAsync() ?? false);
     }
@@ -141,7 +158,7 @@ public sealed class BoxRepository
         await using var connection = await _dataSource.OpenConnectionAsync();
         await using var command = new NpgsqlCommand(@"
             SELECT box.model_data, box.model_content_type, box.model_file_name
-            FROM boxes box
+            FROM materials box
             JOIN qr_codes qr ON qr.id = box.qr_code_id
             WHERE qr.code = ANY(@codes) AND qr.is_active = TRUE AND box.is_active = TRUE
               AND box.model_data IS NOT NULL
@@ -155,17 +172,24 @@ public sealed class BoxRepository
     }
 
     /// <summary>Возвращает список QR-кодов и краткие сведения о связанных коробках.</summary>
-    public async Task<List<object>> GetAllBoxesAsync()
+    public async Task<List<object>> GetAllBoxesAsync(long? batchId)
     {
         await using var connection = await _dataSource.OpenConnectionAsync();
         await using var command = new NpgsqlCommand(@"
-            SELECT qr.id, qr.code, qr.object_name, box.id, box.title, qr.is_active,
-                   EXISTS (SELECT 1 FROM box_photos photo WHERE photo.box_id = box.id),
-                   (SELECT COUNT(*) FROM box_items item WHERE item.box_id = box.id AND item.is_active = TRUE),
+            SELECT qr.id, qr.code, qr.object_name, box.id,
+                   COALESCE(assigned.position_data->>'itemName', box.title), qr.is_active,
+                   EXISTS (SELECT 1 FROM material_photos photo WHERE photo.material_id = box.id),
+                   CASE WHEN assigned.position_data IS NOT NULL THEN 1 ELSE
+                       (SELECT COUNT(*) FROM material_items item WHERE item.material_id = box.id AND item.is_active = TRUE)
+                   END,
                    box.model_data IS NOT NULL
             FROM qr_codes qr
-            LEFT JOIN boxes box ON box.qr_code_id = qr.id
-            ORDER BY qr.object_name, qr.id", connection);
+            LEFT JOIN materials box ON box.qr_code_id = qr.id
+            LEFT JOIN inventory_batch_materials assigned ON assigned.inventory_batch_id = @batchId
+                AND assigned.qr_code_id = qr.id
+            WHERE @batchId IS NULL OR assigned.qr_code_id IS NOT NULL
+            ORDER BY assigned.sort_order NULLS LAST, qr.object_name, qr.id", connection);
+        command.Parameters.Add("batchId", NpgsqlDbType.Bigint).Value = (object?)batchId ?? DBNull.Value;
 
         var boxes = new List<object>();
         await using var reader = await command.ExecuteReaderAsync();
@@ -196,7 +220,7 @@ public sealed class BoxRepository
         await using var connection = await _dataSource.OpenConnectionAsync();
         await using (var divisionsCommand = new NpgsqlCommand(@"
             SELECT DISTINCT BTRIM(structural_division)
-            FROM box_items
+            FROM material_items
             WHERE NULLIF(BTRIM(structural_division), '') IS NOT NULL
             ORDER BY 1", connection))
         await using (var reader = await divisionsCommand.ExecuteReaderAsync())
@@ -207,7 +231,7 @@ public sealed class BoxRepository
 
         await using (var warehousesCommand = new NpgsqlCommand(@"
             SELECT DISTINCT BTRIM(warehouse)
-            FROM box_items
+            FROM material_items
             WHERE NULLIF(BTRIM(warehouse), '') IS NOT NULL
             ORDER BY 1", connection))
         await using (var reader = await warehousesCommand.ExecuteReaderAsync())
@@ -228,10 +252,10 @@ public sealed class BoxRepository
         await using var connection = await _dataSource.OpenConnectionAsync();
         await using var command = new NpgsqlCommand(@"
             SELECT qr.code, qr.object_name, box.id, box.title,
-                   EXISTS (SELECT 1 FROM box_photos photo WHERE photo.box_id = box.id),
+                   EXISTS (SELECT 1 FROM material_photos photo WHERE photo.material_id = box.id),
                    box.model_file_name
             FROM qr_codes qr
-            LEFT JOIN boxes box ON box.qr_code_id = qr.id
+            LEFT JOIN materials box ON box.qr_code_id = qr.id
             WHERE qr.id = @qrCodeId", connection);
         command.Parameters.AddWithValue("qrCodeId", qrCodeId);
 
@@ -257,7 +281,7 @@ public sealed class BoxRepository
         await using var transaction = await connection.BeginTransactionAsync();
 
         await using var upsertBox = new NpgsqlCommand(@"
-            INSERT INTO boxes (qr_code_id, title, is_active)
+            INSERT INTO materials (qr_code_id, title, is_active)
             SELECT qr.id, @title, TRUE FROM qr_codes qr WHERE qr.id = @qrCodeId
             ON CONFLICT (qr_code_id) DO UPDATE SET
                 title = EXCLUDED.title,
@@ -278,7 +302,7 @@ public sealed class BoxRepository
         foreach (int page in removalPages)
         {
             await using var removePhoto = new NpgsqlCommand(
-                "DELETE FROM box_photos WHERE box_id = @boxId AND page_number = @page", connection, transaction);
+                "DELETE FROM material_photos WHERE material_id = @boxId AND page_number = @page", connection, transaction);
             removePhoto.Parameters.AddWithValue("boxId", boxId);
             removePhoto.Parameters.AddWithValue("page", page);
             await removePhoto.ExecuteNonQueryAsync();
@@ -287,9 +311,9 @@ public sealed class BoxRepository
         foreach (var upload in photoUploads)
         {
             await using var savePhoto = new NpgsqlCommand(@"
-                INSERT INTO box_photos (box_id, page_number, image_data, content_type, caption, updated_at)
+                INSERT INTO material_photos (material_id, page_number, image_data, content_type, caption, updated_at)
                 VALUES (@boxId, @page, @image, @type, @caption, NOW())
-                ON CONFLICT (box_id, page_number) DO UPDATE SET
+                ON CONFLICT (material_id, page_number) DO UPDATE SET
                     image_data = EXCLUDED.image_data,
                     content_type = EXCLUDED.content_type,
                     caption = EXCLUDED.caption,
@@ -303,9 +327,9 @@ public sealed class BoxRepository
         }
 
         await using (var archiveItems = new NpgsqlCommand(@"
-            UPDATE box_items
+            UPDATE material_items
             SET is_active = FALSE, name = '__inventory_archived_' || id::text || '_' || txid_current()::text
-            WHERE box_id = @boxId AND is_active = TRUE", connection, transaction))
+            WHERE material_id = @boxId AND is_active = TRUE", connection, transaction))
         {
             archiveItems.Parameters.AddWithValue("boxId", boxId);
             await archiveItems.ExecuteNonQueryAsync();
@@ -316,13 +340,13 @@ public sealed class BoxRepository
             if (item.id > 0)
             {
                 await using var updateItem = new NpgsqlCommand(@"
-                    UPDATE box_items
+                    UPDATE material_items
                     SET name = @name, description = @description, sort_order = @sortOrder,
                         expected_quantity = @expectedQuantity, model_type = @modelType,
                         structural_division = @structuralDivision, warehouse = @warehouse,
                         ens_code = @ensCode, account_code = @accountCode, mol = @mol,
                         storage_location = @storageLocation, unit = @unit, is_active = TRUE
-                    WHERE id = @id AND box_id = @boxId", connection, transaction);
+                    WHERE id = @id AND material_id = @boxId", connection, transaction);
                 updateItem.Parameters.AddWithValue("id", item.id);
                 updateItem.Parameters.AddWithValue("boxId", boxId);
                 AddChecklistParameters(updateItem, item);
@@ -335,8 +359,8 @@ public sealed class BoxRepository
             else
             {
                 await using var insertItem = new NpgsqlCommand(@"
-                    INSERT INTO box_items
-                        (box_id, name, description, sort_order, is_active, expected_quantity, model_type,
+                    INSERT INTO material_items
+                        (material_id, name, description, sort_order, is_active, expected_quantity, model_type,
                          structural_division, warehouse, ens_code, account_code, mol, storage_location, unit)
                     VALUES (@boxId, @name, @description, @sortOrder, TRUE, @expectedQuantity, @modelType,
                             @structuralDivision, @warehouse, @ensCode, @accountCode, @mol, @storageLocation, @unit)", connection, transaction);
@@ -349,7 +373,7 @@ public sealed class BoxRepository
         if (removeModel || glbModel is { Length: > 0 })
         {
             await using var saveModel = new NpgsqlCommand(@"
-                UPDATE boxes
+                UPDATE materials
                 SET model_file_name = @fileName,
                     model_content_type = @contentType,
                     model_data = @modelData,

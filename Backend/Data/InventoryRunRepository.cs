@@ -33,95 +33,22 @@ public class InventoryRunRepository
 
     public InventoryRunRepository(NpgsqlDataSource dataSource) => _dataSource = dataSource;
 
-    /// <summary>Создаёт серверное задание на проверку выбранного списка коробок.</summary>
-    public async Task<(long id, Guid clientBatchId)> CreateAssignmentAsync(
-        long userId, IReadOnlyList<long> requestedQrIds)
-    {
-        long[] qrIds = requestedQrIds?.Where(id => id > 0).Distinct().ToArray() ?? Array.Empty<long>();
-        if (qrIds.Length == 0)
-            throw new ArgumentException("Выберите хотя бы одну коробку для инвентаризации.");
-
-        await using var conn = await _dataSource.OpenConnectionAsync();
-        await using var tran = await conn.BeginTransactionAsync();
-
-        await using (var userCommand = new NpgsqlCommand(
-            "SELECT 1 FROM users WHERE id = @userId AND is_active = TRUE", conn, tran))
-        {
-            userCommand.Parameters.AddWithValue("userId", userId);
-            if (await userCommand.ExecuteScalarAsync() is null)
-                throw new ArgumentException("Выбранный сотрудник не найден или отключён.");
-        }
-
-        await using (var activeCommand = new NpgsqlCommand(@"
-            SELECT 1 FROM inventory_batches
-            WHERE user_id = @userId AND status IN ('assigned', 'in_progress')
-            LIMIT 1", conn, tran))
-        {
-            activeCommand.Parameters.AddWithValue("userId", userId);
-            if (await activeCommand.ExecuteScalarAsync() is not null)
-                throw new InvalidOperationException("У этого сотрудника уже есть незавершённое назначение.");
-        }
-
-        await using (var qrCommand = new NpgsqlCommand(@"
-            SELECT q.id
-            FROM qr_codes q
-            JOIN boxes box ON box.qr_code_id = q.id AND box.is_active = TRUE
-            WHERE q.id = ANY(@qrIds) AND q.is_active = TRUE
-              AND EXISTS (
-                  SELECT 1 FROM box_items item
-                  WHERE item.box_id = box.id AND item.is_active = TRUE
-              )", conn, tran))
-        {
-            qrCommand.Parameters.AddWithValue("qrIds", NpgsqlDbType.Array | NpgsqlDbType.Bigint, qrIds);
-            var validIds = new List<long>();
-            await using var reader = await qrCommand.ExecuteReaderAsync();
-            while (await reader.ReadAsync()) validIds.Add(reader.GetInt64(0));
-            if (validIds.Count != qrIds.Length)
-                throw new ArgumentException("Каждый QR должен принадлежать активной коробке с заполненным перечнем.");
-        }
-
-        Guid clientBatchId = Guid.NewGuid();
-        long batchId;
-        await using (var batchCommand = new NpgsqlCommand(@"
-            INSERT INTO inventory_batches
-                (client_batch_id, user_id, expected_box_count, status, started_at)
-            VALUES (@clientBatchId, @userId, @boxCount, 'assigned', NOW())
-            RETURNING id", conn, tran))
-        {
-            batchCommand.Parameters.AddWithValue("clientBatchId", clientBatchId);
-            batchCommand.Parameters.AddWithValue("userId", userId);
-            batchCommand.Parameters.AddWithValue("boxCount", qrIds.Length);
-            batchId = (long)(await batchCommand.ExecuteScalarAsync())!;
-        }
-
-        foreach (long qrId in qrIds)
-        {
-            await using var boxCommand = new NpgsqlCommand(@"
-                INSERT INTO inventory_batch_boxes (inventory_batch_id, qr_code_id)
-                VALUES (@batchId, @qrCodeId)", conn, tran);
-            boxCommand.Parameters.AddWithValue("batchId", batchId);
-            boxCommand.Parameters.AddWithValue("qrCodeId", qrId);
-            await boxCommand.ExecuteNonQueryAsync();
-        }
-
-        await tran.CommitAsync();
-        return (batchId, clientBatchId);
-    }
-
     /// <summary>Возвращает общую активную опись, а при её отсутствии — назначение сотрудника.</summary>
-    public async Task<InventoryAssignmentDto?> GetActiveAssignmentForUserAsync(long userId)
+    public async Task<InventoryAssignmentDto?> GetActiveAssignmentForUserAsync(long userId, string? departmentCode = null)
     {
         await using var conn = await _dataSource.OpenConnectionAsync();
         long batchId;
         var assignment = new InventoryAssignmentDto();
 
         await using (var batchCommand = new NpgsqlCommand(@"
-            SELECT batch.id, batch.client_batch_id, batch.expected_box_count, batch.status
+            SELECT batch.id, batch.client_batch_id, batch.expected_material_count, batch.status, batch.inventory_title
             FROM inventory_batches batch
-            WHERE (batch.source_file_data IS NOT NULL OR (@userId > 0 AND batch.user_id = @userId))
+            WHERE (batch.department_code = @departmentCode OR
+                   (@departmentCode IS NULL AND batch.department_code IS NULL
+                    AND (batch.source_file_data IS NOT NULL OR (@userId > 0 AND batch.legacy_user_id = @userId))))
               AND batch.status IN ('assigned', 'in_progress')
               AND EXISTS (
-                  SELECT 1 FROM inventory_batch_boxes assigned
+                  SELECT 1 FROM inventory_batch_materials assigned
                   WHERE assigned.inventory_batch_id = batch.id
               )
             ORDER BY CASE WHEN batch.source_file_data IS NOT NULL THEN 0 ELSE 1 END,
@@ -129,19 +56,23 @@ public class InventoryRunRepository
             LIMIT 1", conn))
         {
             batchCommand.Parameters.AddWithValue("userId", userId);
+            batchCommand.Parameters.Add("departmentCode", NpgsqlDbType.Text).Value = (object?)departmentCode ?? DBNull.Value;
             await using var reader = await batchCommand.ExecuteReaderAsync();
             if (!await reader.ReadAsync()) return null;
             batchId = reader.GetInt64(0);
             assignment.clientBatchId = reader.GetGuid(1).ToString("D");
             assignment.expectedBoxCount = reader.GetInt32(2);
             assignment.status = reader.GetString(3);
+            assignment.title = reader.IsDBNull(4) ? null : reader.GetString(4);
         }
 
         await using var boxesCommand = new NpgsqlCommand(@"
-            SELECT qr.id, qr.code, COALESCE(box.title, qr.object_name)
-            FROM inventory_batch_boxes assigned
+            SELECT qr.id, qr.code, COALESCE(assigned.position_data->>'itemName', box.title, qr.object_name, qr.code),
+                   EXISTS (SELECT 1 FROM inventory_runs run
+                           WHERE run.batch_id = @batchId AND run.qr_code_id = qr.id)
+            FROM inventory_batch_materials assigned
             JOIN qr_codes qr ON qr.id = assigned.qr_code_id
-            LEFT JOIN boxes box ON box.qr_code_id = qr.id
+            LEFT JOIN materials box ON box.qr_code_id = qr.id
             WHERE assigned.inventory_batch_id = @batchId
             ORDER BY assigned.sort_order NULLS LAST, qr.code", conn);
         boxesCommand.Parameters.AddWithValue("batchId", batchId);
@@ -152,7 +83,8 @@ public class InventoryRunRepository
             {
                 qrCodeId = boxesReader.GetInt64(0),
                 qrCode = boxesReader.GetString(1),
-                title = boxesReader.GetString(2)
+                title = boxesReader.GetString(2),
+                completed = boxesReader.GetBoolean(3)
             });
         }
 
@@ -160,24 +92,27 @@ public class InventoryRunRepository
     }
 
     /// <summary>Возвращает активное назначение и последние завершённые общие проверки сотрудника.</summary>
-    public async Task<InventoryAssignmentOverviewDto> GetAssignmentOverviewForUserAsync(long userId)
+    public async Task<InventoryAssignmentOverviewDto> GetAssignmentOverviewForUserAsync(long userId, string? departmentCode = null)
     {
         var overview = new InventoryAssignmentOverviewDto
         {
-            activeAssignment = await GetActiveAssignmentForUserAsync(userId)
+            activeAssignment = await GetActiveAssignmentForUserAsync(userId, departmentCode)
         };
 
         await using var conn = await _dataSource.OpenConnectionAsync();
         await using var cmd = new NpgsqlCommand(@"
-            SELECT batch.client_batch_id, batch.expected_box_count, batch.status,
-                   batch.started_at, batch.completed_at, COUNT(run.id)::INT
+            SELECT batch.client_batch_id, batch.expected_material_count, batch.status,
+                   batch.started_at, batch.completed_at, COUNT(DISTINCT run.qr_code_id)::INT, batch.inventory_title
             FROM inventory_batches batch
             LEFT JOIN inventory_runs run ON run.batch_id = batch.id
-            WHERE batch.user_id = @userId AND batch.status = 'completed'
+            WHERE batch.status = 'completed' AND
+                  (batch.department_code = @departmentCode OR
+                   (@departmentCode IS NULL AND batch.department_code IS NULL AND batch.legacy_user_id = @userId))
             GROUP BY batch.id
             ORDER BY batch.completed_at DESC NULLS LAST, batch.started_at DESC
             LIMIT 20", conn);
         cmd.Parameters.AddWithValue("userId", userId);
+        cmd.Parameters.Add("departmentCode", NpgsqlDbType.Text).Value = (object?)departmentCode ?? DBNull.Value;
 
         await using var reader = await cmd.ExecuteReaderAsync();
         while (await reader.ReadAsync())
@@ -192,7 +127,8 @@ public class InventoryRunRepository
                 completedAt = reader.IsDBNull(4)
                     ? null
                     : new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(4), DateTimeKind.Utc)),
-                completedBoxCount = reader.GetInt32(5)
+                completedBoxCount = reader.GetInt32(5),
+                title = reader.IsDBNull(6) ? null : reader.GetString(6)
             });
         }
 
@@ -205,9 +141,9 @@ public class InventoryRunRepository
     {
         await using var cmd = new NpgsqlCommand(@"
             SELECT NOT EXISTS (
-                       SELECT 1 FROM inventory_batch_boxes WHERE inventory_batch_id = @batchId
+                       SELECT 1 FROM inventory_batch_materials WHERE inventory_batch_id = @batchId
                    ) OR EXISTS (
-                       SELECT 1 FROM inventory_batch_boxes
+                       SELECT 1 FROM inventory_batch_materials
                        WHERE inventory_batch_id = @batchId AND qr_code_id = @qrCodeId
                    )", conn, tran);
         cmd.Parameters.AddWithValue("batchId", batchId);
@@ -227,17 +163,19 @@ public class InventoryRunRepository
         await using var conn = await _dataSource.OpenConnectionAsync();
         await using var cmd = new NpgsqlCommand(@"
             SELECT r.id, r.completed_at,
-                   COALESCE(u.full_name, 'Общий терминал'), COALESCE(u.department, ''),
+                   COALESCE(u.full_name, ''), COALESCE(d.name, u.department, ''),
                    c.title, q.code,
                    COUNT(i.id) FILTER (WHERE i.status = 'present') AS present_count,
                    COUNT(i.id) FILTER (WHERE i.status = 'partial') AS partial_count,
                    COUNT(i.id) FILTER (WHERE i.status = 'missing') AS missing_count
             FROM inventory_runs r
-            LEFT JOIN users u ON u.id = r.user_id
-            JOIN boxes c ON c.id = r.box_id
+            LEFT JOIN inventory_batches b ON b.id = r.batch_id
+            LEFT JOIN departments d ON d.code = b.department_code
+            LEFT JOIN inventory_archive.users u ON u.id = r.legacy_user_id
+            JOIN materials c ON c.id = r.material_id
             JOIN qr_codes q ON q.id = r.qr_code_id
             LEFT JOIN inventory_run_items i ON i.inventory_run_id = r.id
-            GROUP BY r.id, u.full_name, u.department, c.title, q.code
+            GROUP BY r.id, u.full_name, u.department, d.name, c.title, q.code
             ORDER BY r.completed_at DESC
             LIMIT @limit", conn);
         cmd.Parameters.AddWithValue("limit", Math.Clamp(limit, 1, 500));
@@ -278,8 +216,8 @@ public class InventoryRunRepository
 
         await using var mainCmd = new NpgsqlCommand(@"
             SELECT r.id, r.client_run_id, r.started_at, r.completed_at,
-                   COALESCE(r.user_id, 0), COALESCE(u.full_name, 'Общий терминал'),
-                   COALESCE(u.department, ''), c.title, q.code, r.report_note,
+                   COALESCE(r.legacy_user_id, 0), COALESCE(u.full_name, ''),
+                   COALESCE(d.name, u.department, ''), c.title, q.code, r.report_note,
                    EXISTS (
                        SELECT 1 FROM inventory_run_attachments a
                        WHERE a.inventory_run_id = r.id AND a.attachment_type = 'photo'
@@ -289,8 +227,10 @@ public class InventoryRunRepository
                        WHERE a.inventory_run_id = r.id AND a.attachment_type = 'voice'
                    )
             FROM inventory_runs r
-            LEFT JOIN users u ON u.id = r.user_id
-            JOIN boxes c ON c.id = r.box_id
+            LEFT JOIN inventory_batches b ON b.id = r.batch_id
+            LEFT JOIN departments d ON d.code = b.department_code
+            LEFT JOIN inventory_archive.users u ON u.id = r.legacy_user_id
+            JOIN materials c ON c.id = r.material_id
             JOIN qr_codes q ON q.id = r.qr_code_id
             WHERE r.id = @runId", conn);
         mainCmd.Parameters.AddWithValue("runId", runId);
@@ -328,7 +268,7 @@ public class InventoryRunRepository
             SELECT runItem.item_name_snapshot, runItem.status, COALESCE(runItem.comment, ''),
                    runItem.expected_quantity_snapshot, runItem.actual_quantity
             FROM inventory_run_items runItem
-            JOIN box_items checklistItem ON checklistItem.id = runItem.box_item_id
+            JOIN material_items checklistItem ON checklistItem.id = runItem.material_item_id
             WHERE runItem.inventory_run_id = @runId
             ORDER BY checklistItem.sort_order, checklistItem.id, runItem.id", conn);
         itemsCmd.Parameters.AddWithValue("runId", runId);
@@ -414,22 +354,32 @@ public class InventoryRunRepository
     /// <summary>Создаёт общую проверку либо возвращает уже созданную для офлайн-пакета.</summary>
     public async Task<long?> GetOrCreateBatchIdAsync(
         NpgsqlConnection conn, NpgsqlTransaction tran, Guid clientBatchId,
-        int userId, int expectedBoxCount, DateTime startedAt)
+        int userId, int expectedBoxCount, DateTime startedAt, string? departmentCode)
     {
-        await using var cmd = new NpgsqlCommand(@"
-            INSERT INTO inventory_batches (client_batch_id, user_id, expected_box_count, started_at)
+        // Отчёт отдела может только продолжить существующую опись, выданную сервером.
+        string sql = departmentCode != null ? @"
+            UPDATE inventory_batches
+            SET status = 'in_progress', updated_at = NOW()
+            WHERE client_batch_id = @clientBatchId AND department_code = @departmentCode
+              AND expected_material_count = @expectedBoxCount AND status IN ('assigned', 'in_progress')
+            RETURNING id" : @"
+            INSERT INTO inventory_batches (client_batch_id, legacy_user_id, expected_material_count, started_at)
             VALUES (@clientBatchId, NULLIF(@userId, 0), @expectedBoxCount, @startedAt)
             ON CONFLICT (client_batch_id) DO UPDATE
                 SET status = 'in_progress', updated_at = NOW()
-                WHERE (inventory_batches.user_id = EXCLUDED.user_id
+                WHERE inventory_batches.department_code IS NULL
+                  AND (inventory_batches.legacy_user_id IS NOT DISTINCT FROM EXCLUDED.legacy_user_id
                        OR inventory_batches.source_file_data IS NOT NULL)
-                  AND inventory_batches.expected_box_count = EXCLUDED.expected_box_count
+                  AND inventory_batches.expected_material_count = EXCLUDED.expected_material_count
                   AND inventory_batches.status IN ('assigned', 'in_progress')
-            RETURNING id", conn, tran);
+            RETURNING id";
+        await using var cmd = new NpgsqlCommand(sql, conn, tran);
         cmd.Parameters.AddWithValue("clientBatchId", clientBatchId);
         cmd.Parameters.AddWithValue("userId", userId);
         cmd.Parameters.AddWithValue("expectedBoxCount", expectedBoxCount);
         cmd.Parameters.AddWithValue("startedAt", startedAt);
+        if (departmentCode != null)
+            cmd.Parameters.AddWithValue("departmentCode", departmentCode);
 
         var result = await cmd.ExecuteScalarAsync();
         return result is long id ? id : null;
@@ -457,7 +407,7 @@ public class InventoryRunRepository
             WHERE batch.id = @batchId
               AND batch.status = 'in_progress'
               AND (SELECT COUNT(*) FROM inventory_runs run WHERE run.batch_id = batch.id)
-                    >= batch.expected_box_count
+                    >= batch.expected_material_count
             RETURNING id", conn, tran);
         cmd.Parameters.AddWithValue("batchId", batchId);
         cmd.Parameters.AddWithValue("completedAt", completedAt);
@@ -470,7 +420,7 @@ public class InventoryRunRepository
     {
         await using var cmd = new NpgsqlCommand(@"
             INSERT INTO inventory_runs
-                (client_run_id, box_id, user_id, qr_code_id, started_at, completed_at, batch_id, report_note)
+                (client_run_id, material_id, legacy_user_id, qr_code_id, started_at, completed_at, batch_id, report_note)
             VALUES (@clientRunId, @boxId, NULLIF(@userId, 0), @qrCodeId, @startedAt, @completedAt, @batchId, @reportNote)
             ON CONFLICT (client_run_id) DO NOTHING
             RETURNING id", conn, tran);
@@ -515,14 +465,22 @@ public class InventoryRunRepository
     {
         await using var cmd = new NpgsqlCommand(@"
             INSERT INTO inventory_run_items
-                (inventory_run_id, box_item_id, item_name_snapshot, status,
+                (inventory_run_id, material_item_id, item_name_snapshot, status,
                  expected_quantity_snapshot, actual_quantity, comment,
                  structural_division_snapshot, warehouse_snapshot, ens_code_snapshot,
                  account_code_snapshot, mol_snapshot, storage_location_snapshot, unit_snapshot)
             SELECT @runId, item.id, @itemName, @status, @expectedQuantity, @actualQuantity, @comment,
-                   item.structural_division, item.warehouse, item.ens_code, item.account_code,
-                   item.mol, item.storage_location, item.unit
-            FROM box_items item
+                   COALESCE(assigned.position_data->>'structuralDivision', item.structural_division),
+                   COALESCE(assigned.position_data->>'warehouse', item.warehouse),
+                   COALESCE(assigned.position_data->>'ensCode', item.ens_code),
+                   COALESCE(assigned.position_data->>'accountCode', item.account_code),
+                   COALESCE(assigned.position_data->>'mol', item.mol),
+                   COALESCE(assigned.position_data->>'storageLocation', item.storage_location),
+                   COALESCE(assigned.position_data->>'unit', item.unit)
+            FROM material_items item
+            JOIN inventory_runs run ON run.id = @runId
+            LEFT JOIN inventory_batch_materials assigned ON assigned.inventory_batch_id = run.batch_id
+                AND assigned.qr_code_id = run.qr_code_id AND (assigned.position_data->>'itemId')::BIGINT = item.id
             WHERE item.id = @itemId", conn, tran);
         
         cmd.Parameters.AddWithValue("runId", runId);
@@ -552,8 +510,8 @@ public class InventoryRunRepository
                    COALESCE(result.unit_snapshot, ''),
                    result.expected_quantity_snapshot, result.actual_quantity, result.status,
                    COALESCE(NULLIF(BTRIM(result.comment), ''), NULLIF(BTRIM(run.report_note), ''), ''),
-                   COALESCE(userRow.full_name, 'Общий терминал'),
-                   COALESCE(userRow.department, ''),
+                   COALESCE(userRow.full_name, ''),
+                   COALESCE(d.name, userRow.department, ''),
                    run.completed_at,
                    run.id,
                    (
@@ -564,11 +522,13 @@ public class InventoryRunRepository
                    )
             FROM inventory_runs run
             JOIN inventory_run_items result ON result.inventory_run_id = run.id
-            JOIN boxes box ON box.id = run.box_id
+            JOIN materials box ON box.id = run.material_id
             JOIN qr_codes qr ON qr.id = run.qr_code_id
-            LEFT JOIN inventory_batch_boxes assigned
+            LEFT JOIN inventory_batch_materials assigned
                    ON assigned.inventory_batch_id = run.batch_id AND assigned.qr_code_id = run.qr_code_id
-            LEFT JOIN users userRow ON userRow.id = run.user_id
+            LEFT JOIN inventory_archive.users userRow ON userRow.id = run.legacy_user_id
+            LEFT JOIN inventory_batches b ON b.id = run.batch_id
+            LEFT JOIN departments d ON d.code = b.department_code
             WHERE run.batch_id = @batchId
             ORDER BY assigned.sort_order NULLS LAST, qr.code, result.item_name_snapshot", conn);
         cmd.Parameters.AddWithValue("batchId", batchId);
@@ -588,21 +548,48 @@ public class InventoryRunRepository
         return rows;
     }
 
+    /// <summary>Возвращает только поля, нужные выпадающим спискам инвентаризаций.</summary>
+    public async Task<List<object>> GetBatchOptionsAsync()
+    {
+        await using var command = _dataSource.CreateCommand(@"
+            SELECT batch.id, batch.inventory_title, department.name, batch.started_at
+            FROM inventory_batches batch
+            LEFT JOIN departments department ON department.code = batch.department_code
+            WHERE EXISTS (
+                SELECT 1 FROM inventory_batch_materials assigned WHERE assigned.inventory_batch_id = batch.id
+            )
+            ORDER BY batch.started_at DESC, batch.id DESC");
+        var options = new List<object>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            long id = reader.GetInt64(0);
+            options.Add(new
+            {
+                id,
+                title = reader.IsDBNull(1) ? $"Опись №{id}" : reader.GetString(1),
+                department = reader.IsDBNull(2) ? null : reader.GetString(2),
+                startedAt = reader.GetDateTime(3)
+            });
+        }
+        return options;
+    }
+
     /// <summary>Список общих проверок для администраторской панели.</summary>
     public async Task<List<object>> GetBatchesAsync(int limit)
     {
         await using var conn = await _dataSource.OpenConnectionAsync();
         await using var cmd = new NpgsqlCommand(@"
-            SELECT batch.id, batch.expected_box_count, batch.status, batch.started_at,
+            SELECT batch.id, batch.expected_material_count, batch.status, batch.started_at,
                    batch.completed_at,
-                   COALESCE(batch.inventory_title, userRow.full_name, 'Старая инвентаризация'),
+                   COALESCE(batch.inventory_title, 'Старая инвентаризация'),
                    COUNT(DISTINCT run.id) AS boxes_completed,
-                   COUNT(DISTINCT run_item.id) AS positions_count
+                   COUNT(DISTINCT run_item.id) AS positions_count, department.name
             FROM inventory_batches batch
-            LEFT JOIN users userRow ON userRow.id = batch.user_id
+            LEFT JOIN departments department ON department.code = batch.department_code
             LEFT JOIN inventory_runs run ON run.batch_id = batch.id
             LEFT JOIN inventory_run_items run_item ON run_item.inventory_run_id = run.id
-            GROUP BY batch.id, userRow.full_name
+            GROUP BY batch.id, department.name
             ORDER BY batch.started_at DESC
             LIMIT @limit", conn);
         cmd.Parameters.AddWithValue("limit", Math.Clamp(limit, 1, 500));
@@ -621,6 +608,7 @@ public class InventoryRunRepository
                 title = reader.GetString(5),
                 completedPositionCount = reader.GetInt64(6),
                 positionCount = reader.GetInt64(7),
+                department = reader.IsDBNull(8) ? null : reader.GetString(8),
                 excelUrl = $"/api/admin/inventory/batches/{reader.GetInt64(0)}/excel"
             });
         }

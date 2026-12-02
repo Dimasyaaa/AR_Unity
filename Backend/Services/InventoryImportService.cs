@@ -1,4 +1,5 @@
 using Backend.Helpers;
+using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -9,6 +10,7 @@ public sealed class InventoryImportService
 {
     private const int MaximumWorkbookSize = 20 * 1024 * 1024;
     private const long InventoryLockId = 746231885412501;
+    private static readonly JsonSerializerOptions PositionJson = new(JsonSerializerDefaults.Web);
     private readonly NpgsqlDataSource _dataSource;
 
     public InventoryImportService(NpgsqlDataSource dataSource) => _dataSource = dataSource;
@@ -16,11 +18,15 @@ public sealed class InventoryImportService
     /// <summary>Читает книгу и возвращает строки для предварительного просмотра в админке.</summary>
     public List<InventoryOpisRow> Preview(byte[] workbookBytes) => InventoryOpisExcelReader.Read(workbookBytes);
 
-    /// <summary>Создаёт общую опись, QR-коды и позиции без назначения конкретному сотруднику.</summary>
+    /// <summary>Создаёт опись для отдела и связывает её строки с QR-кодами.</summary>
     public async Task<(long batchId, Guid clientBatchId, int positionCount)> StartAsync(
         byte[] workbookBytes,
-        string fileName)
+        string fileName,
+        string departmentCode)
     {
+        if (!InventoryDepartments.IsValid(departmentCode))
+            throw new InvalidDataException("Выберите отдел: склад или офисное помещение.");
+
         if (workbookBytes.Length == 0 || workbookBytes.Length > MaximumWorkbookSize)
             throw new InvalidDataException("Размер Excel-файла должен быть от 1 байта до 20 МБ.");
 
@@ -35,24 +41,7 @@ public sealed class InventoryImportService
         await using var connection = await _dataSource.OpenConnectionAsync();
         await using var transaction = await connection.BeginTransactionAsync();
 
-        // Блокировка не даёт двум одновременным запросам запустить две активные описи.
-        await using (var lockCommand = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@lockId)", connection, transaction))
-        {
-            lockCommand.Parameters.AddWithValue("lockId", InventoryLockId);
-            await lockCommand.ExecuteNonQueryAsync();
-        }
-
-        await using (var activeCommand = new NpgsqlCommand(@"
-            SELECT id
-            FROM inventory_batches
-            WHERE source_file_data IS NOT NULL AND status IN ('assigned', 'in_progress')
-            ORDER BY started_at DESC
-            LIMIT 1", connection, transaction))
-        {
-            object? activeId = await activeCommand.ExecuteScalarAsync();
-            if (activeId is not null)
-                throw new InvalidOperationException("Уже есть активная опись. Завершите текущую инвентаризацию перед загрузкой следующей.");
-        }
+        await LockAvailableDepartmentAsync(connection, transaction, departmentCode);
 
         Guid clientBatchId = Guid.NewGuid();
         string safeFileName = Path.GetFileName(fileName);
@@ -61,10 +50,10 @@ public sealed class InventoryImportService
         long batchId;
         await using (var batchCommand = new NpgsqlCommand(@"
             INSERT INTO inventory_batches
-                (client_batch_id, user_id, expected_box_count, status, started_at,
-                 inventory_title, source_file_name, source_file_data)
-            VALUES (@clientBatchId, NULL, @positionCount, 'assigned', NOW(),
-                    @title, @fileName, @fileData)
+                (client_batch_id, expected_material_count, status, started_at,
+                 inventory_title, source_file_name, source_file_data, department_code)
+            VALUES (@clientBatchId, @positionCount, 'assigned', NOW(),
+                    @title, @fileName, @fileData, @departmentCode)
             RETURNING id", connection, transaction))
         {
             batchCommand.Parameters.AddWithValue("clientBatchId", clientBatchId);
@@ -72,6 +61,7 @@ public sealed class InventoryImportService
             batchCommand.Parameters.AddWithValue("title", Path.GetFileNameWithoutExtension(safeFileName));
             batchCommand.Parameters.AddWithValue("fileName", safeFileName);
             batchCommand.Parameters.Add("fileData", NpgsqlDbType.Bytea).Value = workbookBytes;
+            batchCommand.Parameters.AddWithValue("departmentCode", departmentCode);
             batchId = (long)(await batchCommand.ExecuteScalarAsync())!;
         }
 
@@ -81,40 +71,87 @@ public sealed class InventoryImportService
             string qrPayload = payloads[index];
             long qrCodeId = await UpsertQrAsync(connection, transaction, qrPayload, row.ItemName);
             long boxId = await UpsertBoxAsync(connection, transaction, qrCodeId, row.ItemName);
-            await UpsertBoxItemAsync(connection, transaction, boxId, row);
-            await AddBatchQrAsync(connection, transaction, batchId, qrCodeId, index + 1);
+            long itemId = await GetOrCreateMaterialItemAsync(connection, transaction, boxId, row);
+            await AddBatchQrAsync(connection, transaction, batchId, qrCodeId, index + 1, itemId, row);
         }
 
         await transaction.CommitAsync();
         return (batchId, clientBatchId, rows.Count);
     }
 
-    /// <summary>Возвращает метаданные единственной активной описи для главного экрана.</summary>
-    public async Task<object?> GetCurrentAsync()
+    /// <summary>Возвращает активные описи для главного экрана.</summary>
+    public async Task<List<object>> GetCurrentAsync()
     {
         await using var connection = await _dataSource.OpenConnectionAsync();
         await using var command = new NpgsqlCommand(@"
-            SELECT batch.id, batch.inventory_title, batch.source_file_name, batch.expected_box_count,
-                   batch.status, batch.started_at, COUNT(DISTINCT run.id)::INT AS completed_count
+            SELECT batch.id, batch.inventory_title, batch.source_file_name, batch.expected_material_count,
+                   batch.status, batch.started_at, COUNT(DISTINCT run.id)::INT AS completed_count,
+                   batch.department_code, department.name
             FROM inventory_batches batch
+            LEFT JOIN departments department ON department.code = batch.department_code
             LEFT JOIN inventory_runs run ON run.batch_id = batch.id
-            WHERE batch.source_file_data IS NOT NULL AND batch.status IN ('assigned', 'in_progress')
-            GROUP BY batch.id
-            ORDER BY batch.started_at DESC
-            LIMIT 1", connection);
+            WHERE (batch.source_file_data IS NOT NULL OR batch.department_code IS NOT NULL)
+              AND batch.status IN ('assigned', 'in_progress')
+            GROUP BY batch.id, department.name
+            ORDER BY batch.started_at DESC, batch.id DESC", connection);
         await using var reader = await command.ExecuteReaderAsync();
-        if (!await reader.ReadAsync()) return null;
-
-        return new
+        var current = new List<object>();
+        while (await reader.ReadAsync())
         {
-            id = reader.GetInt64(0),
-            title = reader.GetString(1),
-            fileName = reader.GetString(2),
-            expectedPositionCount = reader.GetInt32(3),
-            status = reader.GetString(4),
-            startedAt = reader.GetDateTime(5),
-            completedPositionCount = reader.GetInt32(6)
-        };
+            current.Add(new
+            {
+                id = reader.GetInt64(0),
+                title = reader.IsDBNull(1) ? $"Опись №{reader.GetInt64(0)}" : reader.GetString(1),
+                fileName = reader.IsDBNull(2) ? null : reader.GetString(2),
+                expectedPositionCount = reader.GetInt32(3),
+                status = reader.GetString(4),
+                startedAt = reader.GetDateTime(5),
+                completedPositionCount = reader.GetInt32(6),
+                departmentCode = reader.IsDBNull(7) ? null : reader.GetString(7),
+                department = reader.IsDBNull(8) ? null : reader.GetString(8)
+            });
+        }
+        return current;
+    }
+
+    /// <summary>Назначает отдел старой активной описи, сохраняя исходный файл и уже отправленные результаты.</summary>
+    public async Task<bool> AssignCurrentDepartmentAsync(long batchId, string departmentCode)
+    {
+        if (!InventoryDepartments.IsValid(departmentCode))
+            throw new InvalidDataException("Выберите отдел: склад или офисное помещение.");
+
+        await using var connection = await _dataSource.OpenConnectionAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        await LockAvailableDepartmentAsync(connection, transaction, departmentCode);
+        await using var command = new NpgsqlCommand(@"
+            UPDATE inventory_batches
+            SET department_code = @departmentCode, updated_at = NOW()
+            WHERE id = @batchId AND department_code IS NULL AND source_file_data IS NOT NULL
+              AND status IN ('assigned', 'in_progress')", connection, transaction);
+        command.Parameters.AddWithValue("batchId", batchId);
+        command.Parameters.AddWithValue("departmentCode", departmentCode);
+        bool assigned = await command.ExecuteNonQueryAsync() == 1;
+        await transaction.CommitAsync();
+        return assigned;
+    }
+
+    private static async Task LockAvailableDepartmentAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, string departmentCode)
+    {
+        // Между проверкой и назначением другой запрос не сможет занять тот же отдел.
+        await using (var lockCommand = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@lockId)", connection, transaction))
+        {
+            lockCommand.Parameters.AddWithValue("lockId", InventoryLockId);
+            await lockCommand.ExecuteNonQueryAsync();
+        }
+
+        await using var command = new NpgsqlCommand(@"
+            SELECT EXISTS (
+                SELECT 1 FROM inventory_batches
+                WHERE department_code = @departmentCode AND status IN ('assigned', 'in_progress')
+            )", connection, transaction);
+        command.Parameters.AddWithValue("departmentCode", departmentCode);
+        if (await command.ExecuteScalarAsync() is true)
+            throw new InvalidOperationException("Для этого отдела уже есть активная опись. Сначала завершите её.");
     }
 
     /// <summary>Скачивает исходную книгу, чтобы итоговый экспорт сохранил её оформление.</summary>
@@ -142,9 +179,8 @@ public sealed class InventoryImportService
         if (existing is long existingId)
         {
             await using var update = new NpgsqlCommand(@"
-                UPDATE qr_codes SET object_name = @name, is_active = TRUE WHERE id = @id", connection, transaction);
+                UPDATE qr_codes SET is_active = TRUE WHERE id = @id", connection, transaction);
             update.Parameters.AddWithValue("id", existingId);
-            update.Parameters.AddWithValue("name", itemName);
             await update.ExecuteNonQueryAsync();
             return existingId;
         }
@@ -163,23 +199,23 @@ public sealed class InventoryImportService
         long qrCodeId, string itemName)
     {
         await using var command = new NpgsqlCommand(@"
-            INSERT INTO boxes (qr_code_id, title, is_active)
+            INSERT INTO materials (qr_code_id, title, is_active)
             VALUES (@qrCodeId, @title, TRUE)
             ON CONFLICT (qr_code_id) DO UPDATE SET
-                title = EXCLUDED.title, is_active = TRUE, updated_at = NOW()
+                is_active = TRUE, updated_at = NOW()
             RETURNING id", connection, transaction);
         command.Parameters.AddWithValue("qrCodeId", qrCodeId);
         command.Parameters.AddWithValue("title", itemName);
         return (long)(await command.ExecuteScalarAsync())!;
     }
 
-    /// <summary>Сохраняет одну строку МТР в перечне карточки, сохраняя её идентификатор для истории.</summary>
-    private static async Task UpsertBoxItemAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+    /// <summary>Переиспользует каталог МТР, сохраняя реквизиты новой описи отдельно.</summary>
+    private static async Task<long> GetOrCreateMaterialItemAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         long boxId, InventoryOpisRow row)
     {
         var ids = new List<long>();
         await using (var find = new NpgsqlCommand(@"
-            SELECT id FROM box_items WHERE box_id = @boxId AND is_active = TRUE ORDER BY id FOR UPDATE", connection, transaction))
+            SELECT id FROM material_items WHERE material_id = @boxId AND is_active = TRUE ORDER BY id FOR UPDATE", connection, transaction))
         {
             find.Parameters.AddWithValue("boxId", boxId);
             await using var reader = await find.ExecuteReaderAsync();
@@ -187,23 +223,18 @@ public sealed class InventoryImportService
         }
 
         if (ids.Count > 1)
-            throw new InvalidOperationException($"QR «{row.EnsCode}» уже связан с несколькими позициями. Проверьте его в разделе коробок перед повторным импортом.");
+            throw new InvalidOperationException($"QR «{row.EnsCode}» уже связан с несколькими позициями. Проверьте его в разделе МТР перед повторным импортом.");
+        if (ids.Count == 1)
+            return ids[0];
 
-        const string values = @"
-            name = @name, description = '', sort_order = 10, expected_quantity = @quantity,
-            model_type = 'cube', structural_division = @division, warehouse = @warehouse,
-            ens_code = @ens, account_code = @account, mol = @mol,
-            storage_location = @location, unit = @unit, is_active = TRUE";
-        await using var command = ids.Count == 1
-            ? new NpgsqlCommand($"UPDATE box_items SET {values} WHERE id = @id AND box_id = @boxId", connection, transaction)
-            : new NpgsqlCommand(@"
-                INSERT INTO box_items
-                    (box_id, name, description, sort_order, is_active, expected_quantity, model_type,
+        await using var command = new NpgsqlCommand(@"
+                INSERT INTO material_items
+                    (material_id, name, description, sort_order, is_active, expected_quantity, model_type,
                      structural_division, warehouse, ens_code, account_code, mol, storage_location, unit)
                 VALUES (@boxId, @name, '', 10, TRUE, @quantity, 'cube',
-                        @division, @warehouse, @ens, @account, @mol, @location, @unit)", connection, transaction);
+                        @division, @warehouse, @ens, @account, @mol, @location, @unit)
+                RETURNING id", connection, transaction);
 
-        if (ids.Count == 1) command.Parameters.AddWithValue("id", ids[0]);
         command.Parameters.AddWithValue("boxId", boxId);
         command.Parameters.AddWithValue("name", row.ItemName);
         command.Parameters.AddWithValue("quantity", row.AccountingQuantity!.Value);
@@ -214,20 +245,22 @@ public sealed class InventoryImportService
         AddTextParameter(command, "mol", row.Mol);
         AddTextParameter(command, "location", row.StorageLocation);
         AddTextParameter(command, "unit", row.Unit);
-        await command.ExecuteNonQueryAsync();
+        return (long)(await command.ExecuteScalarAsync())!;
     }
 
     /// <summary>Добавляет QR в перечень общей проверки, не создавая повторную связь.</summary>
     private static async Task AddBatchQrAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        long batchId, long qrCodeId, int sortOrder)
+        long batchId, long qrCodeId, int sortOrder, long itemId, InventoryOpisRow row)
     {
         await using var command = new NpgsqlCommand(@"
-            INSERT INTO inventory_batch_boxes (inventory_batch_id, qr_code_id, sort_order)
-            VALUES (@batchId, @qrCodeId, @sortOrder)
+            INSERT INTO inventory_batch_materials (inventory_batch_id, qr_code_id, sort_order, position_data)
+            VALUES (@batchId, @qrCodeId, @sortOrder, jsonb_build_object('itemId', @itemId) || @positionData)
             ON CONFLICT DO NOTHING", connection, transaction);
         command.Parameters.AddWithValue("batchId", batchId);
         command.Parameters.AddWithValue("qrCodeId", qrCodeId);
         command.Parameters.AddWithValue("sortOrder", sortOrder * 10);
+        command.Parameters.AddWithValue("itemId", itemId);
+        command.Parameters.Add("positionData", NpgsqlDbType.Jsonb).Value = JsonSerializer.Serialize(row, PositionJson);
         await command.ExecuteNonQueryAsync();
     }
 

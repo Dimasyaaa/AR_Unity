@@ -4,7 +4,7 @@
 		<meta charset="UTF-8">
 			<meta name="viewport" content="width=device-width, initial-scale=1.0">
 				<title>AR Inventory</title>
-				<link rel="stylesheet" href="style.css">
+				<link rel="stylesheet" href="/style.css?v=department-inventories-3">
 </head>
 	<body>
 		<div class="container">
@@ -35,25 +35,34 @@
 					<div class="inventory-home-copy">
 						<span class="eyebrow">ИНВЕНТАРИЗАЦИЯ</span>
 						<h2>Начните проверку по готовой описи</h2>
-						<p>Загрузите Excel-файл со списком материальных ценностей. Система подготовит QR-код для каждой строки и передаст общий перечень в приложение.</p>
-						<button class="btn btn-start-inventory" id="open-inventory-import" type="button" onclick="showInventoryImport()">Начать инвентаризацию</button>
+						<p>Выберите отдел и загрузите Excel-опись. Система подготовит QR-коды и передаст перечень в AR-приложение выбранного отдела.</p>
+						<button class="btn btn-start-inventory" id="open-inventory-import" type="button" onclick="showInventoryImport()" disabled>Начать инвентаризацию</button>
 					</div>
-					<!--<div class="inventory-home-art" aria-hidden="true"><span>01</span><span>02</span><span>03</span><i>✓</i></div> -->
 					<div class="inventory-home-art" aria-hidden="true">
     					<img src="img/inventoryLogo.png" alt="Инвентаризация">
 					</div>
 				</section>
 
-			<section class="current-inventory-card" id="current-inventory-card" aria-live="polite">
-				<div class="current-inventory-icon" aria-hidden="true">↗</div>
-				<div><span class="eyebrow">ТЕКУЩАЯ ОПИСЬ</span><h3 id="current-inventory-title">Проверяем состояние…</h3><p id="current-inventory-details" class="hint">Загружаем данные с сервера.</p></div>
+			<section class="current-inventory-list" id="current-inventory-list" aria-label="Описи по отделам" aria-live="polite">
+				<p class="hint">Загружаем описи по отделам…</p>
 			</section>
 
 			<section class="inventory-import-workflow" id="inventory-import-workflow" hidden>
 				<div class="section-heading">
-					<div><span class="eyebrow">НОВАЯ ИНВЕНТАРИЗАЦИЯ</span><h2>Прикрепите Excel-опись</h2><p class="hint">Выберите готовый файл .xlsx. После проверки опись автоматически станет доступна в AR-приложении.</p></div>
+					<div><span class="eyebrow">ИНВЕНТАРИЗАЦИЯ</span><h2 id="inventory-import-heading">Выберите отдел</h2></div>
 					<button class="icon-button" type="button" onclick="hideInventoryImport()" aria-label="Закрыть выбор описи">×</button>
 				</div>
+				<div class="inventory-department-step" id="inventory-department-step">
+					<label for="inventory-department">Отдел</label>
+					<select id="inventory-department" required>
+						<option value="">Выберите отдел</option>
+						<option value="warehouse">Склад</option>
+						<option value="office">Офисное помещение</option>
+					</select>
+					<button class="btn btn-primary" id="inventory-department-next" type="button" onclick="confirmInventoryDepartment()">Продолжить</button>
+				</div>
+				<div id="inventory-file-step" hidden>
+				<p class="hint">Отдел — <strong id="inventory-file-department"></strong>. <button class="btn btn-secondary btn-sm" type="button" onclick="showInventoryImport()">Изменить отдел</button></p>
 				<label class="inventory-file-picker" for="inventory-excel-file">
 					<span class="file-picker-icon" aria-hidden="true">XLS</span>
 					<span><strong>Выберите файл описи</strong><small>Формат .xlsx, размер до 20 МБ</small></span>
@@ -88,6 +97,7 @@
 					</div>
 					<div class="import-preview-footer"><p class="hint">ЕНС/СКК и учётное количество из строк будут использованы для QR-кодов. Опись запускается автоматически после проверки.</p></div>
 				</div>
+				</div>
 			</section>
 			</div>
 
@@ -95,6 +105,7 @@
 				<div class="panel-header">
 					<h2>QR-коды</h2>
 					<div class="header-controls">
+						<select id="qr-inventory-filter" class="search inventory-filter" aria-label="Фильтр QR-кодов по описи"><option value="">Все описи</option></select>
 						<input type="text" class="search" id="search-qr" placeholder="Поиск...">
 							<button class="btn btn-primary" onclick="openQrModal()">Новый QR-код</button>
 						</div>
@@ -128,7 +139,7 @@
 							<option value="calc">Расчёт</option>
 							<option value="error">Ошибки</option>
 						</select>
-						<input type="text" id="sessions-search" class="search" placeholder="Пользователь, QR-код или комментарий…">
+						<input type="text" id="sessions-search" class="search" placeholder="Отдел, QR-код или комментарий…">
 						<button class="btn btn-secondary" onclick="loadSessions()">Обновить</button>
 						<button id="clear-sessions-btn" class="btn btn-danger" onclick="clearAllSessions()" disabled="">
 							Очистить журнал
@@ -139,7 +150,6 @@
 					<thead>
 						<tr>
 							<th>Время</th>
-							<th>Пользователь</th>
 							<th>Отдел</th>
 							<th>Действие</th>
 							<th>QR-код</th>
@@ -159,6 +169,7 @@
 						<p class="hint">Дополните позицию по ЕНС/СКК изображением или 3D-моделью.</p>
 					</div>
 					<div class="header-controls">
+						<select id="materials-inventory-filter" class="search inventory-filter" aria-label="Фильтр МТР по описи"><option value="">Все описи</option></select>
 						<input type="text" class="search" id="search-inventory" placeholder="Поиск по QR или наименованию...">
 						<button class="btn btn-primary" onclick="openNewInventoryBox()">Добавить позицию</button>
 						<button class="btn btn-secondary" onclick="loadInventoryBoxes()">Обновить</button>
@@ -311,12 +322,12 @@
 
 		<div class="toast" id="toast"></div>
 
-		<script src="/js/utils.js"></script>
-		<script src="/js/qr.js"></script>
-		<script src="/js/sessions.js"></script>
+		<script src="/js/utils.js?v=department-inventories-3"></script>
+		<script src="/js/qr.js?v=department-inventories-3"></script>
+		<script src="/js/sessions.js?v=department-selection-2"></script>
 		<script src="/js/inventory-runs.js"></script>
-		<script src="/js/inventory-box.js"></script>
-		<script src="/js/inventory-import.js"></script>
+		<script src="/js/inventory-box.js?v=department-inventories-3"></script>
+		<script src="/js/inventory-import.js?v=department-inventories-3"></script>
 		<script src="/js/main.js"></script>
 </body>
 </html>

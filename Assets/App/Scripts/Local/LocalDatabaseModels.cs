@@ -123,7 +123,7 @@ namespace ArInventory.Local
         public string report_payload { get; set; }
     }
 
-    /// <summary>Локальная запись общей описи; user_id равен нулю в режиме общего терминала.</summary>
+    /// <summary>Локальная запись описи, доступной для проверки выбранным отделом.</summary>
     [Table("local_inventory_batches")]
     public class LocalInventoryBatch
     {
@@ -133,6 +133,9 @@ namespace ArInventory.Local
         [Unique]
         public string client_batch_id { get; set; }
         public long user_id { get; set; }
+        public string department_code { get; set; }
+        public string title { get; set; }
+        public string server_completed_qr_codes { get; set; }
         public int expected_box_count { get; set; }
         // QR-коды из описи храним вместе с локальной партией для работы без сети.
         public string assigned_qr_codes { get; set; }

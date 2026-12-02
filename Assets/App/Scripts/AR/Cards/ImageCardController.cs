@@ -182,6 +182,14 @@ public class ImageCardController : MonoBehaviour
         return selectedPage != previous;
     }
 
+    internal bool SelectPageNumberFromVoice(int ordinal)
+    {
+        if (ordinal < 1 || ordinal > availablePages.Count)
+            return false;
+        ShowBoxView(availablePages.OrderBy(page => page).ElementAt(ordinal - 1));
+        return true;
+    }
+
     private void ShowBoxView(int pageNumber)
     {
         if (rawImage == null || imageRect == null || !availablePages.Contains(pageNumber)) return;
@@ -196,7 +204,7 @@ public class ImageCardController : MonoBehaviour
         int ordinal = System.Array.IndexOf(pages, pageNumber) + 1;
         if (titleText != null)
             titleText.text = texture != null
-                ? $"Коробка: {boxTitle} · Изображение {ordinal} из {pages.Length}"
+                ? $"{boxTitle} · Изображение {ordinal} из {pages.Length}"
                 : $"{boxTitle}\nЗагружается изображение {ordinal}…";
     }
 

@@ -22,6 +22,73 @@ public sealed class VoiceRouter : MonoBehaviour
         ["шесть"] = "6", ["семь"] = "7", ["восемь"] = "8", ["девять"] = "9"
     };
 
+    private static readonly Dictionary<string, int> CountWords = new()
+    {
+        ["десять"] = 10, ["одиннадцать"] = 11, ["двенадцать"] = 12, ["тринадцать"] = 13,
+        ["четырнадцать"] = 14, ["пятнадцать"] = 15, ["шестнадцать"] = 16, ["семнадцать"] = 17,
+        ["восемнадцать"] = 18, ["девятнадцать"] = 19,
+        ["двадцать"] = 20, ["тридцать"] = 30, ["сорок"] = 40, ["пятьдесят"] = 50,
+        ["шестьдесят"] = 60, ["семьдесят"] = 70, ["восемьдесят"] = 80, ["девяносто"] = 90,
+        ["сто"] = 100, ["двести"] = 200, ["триста"] = 300, ["четыреста"] = 400, ["пятьсот"] = 500,
+        ["шестьсот"] = 600, ["семьсот"] = 700, ["восемьсот"] = 800, ["девятьсот"] = 900
+    };
+
+    internal static bool TryParseNumber(string value, out int number)
+    {
+        if (Regex.IsMatch(value, @"^\d+(?: \d{3})*$"))
+            return int.TryParse(value.Replace(" ", ""), out number) && number <= 100000;
+
+        number = 0;
+        int group = 0;
+        int previousRank = 4;
+        foreach (string word in value.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (word == "тысяча" || word == "тысячи" || word == "тысяч")
+            {
+                if (number != 0 || (group == 0 && word != "тысяча"))
+                    return false;
+                number = Math.Max(1, group) * 1000;
+                group = 0;
+                previousRank = 4;
+                continue;
+            }
+
+            if (DigitWords.TryGetValue(word, out string digit))
+            {
+                if (digit == "0")
+                    return value == word;
+                if (previousRank <= 1)
+                    return false;
+                group += digit[0] - '0';
+                previousRank = 1;
+            }
+            else if (CountWords.TryGetValue(word, out int part))
+            {
+                int rank = part >= 100 ? 3 : 2;
+                if (rank >= previousRank)
+                    return false;
+                group += part;
+                previousRank = part >= 10 && part < 20 ? 1 : rank;
+            }
+            else return false;
+        }
+
+        number += group;
+        return number > 0 && number <= 100000;
+    }
+
+    private static string ConvertSpokenDigits(string value)
+    {
+        string normalized = Normalize(value);
+        if (TryParseNumber(normalized, out int whole) && normalized.Any(char.IsLetter))
+            return whole.ToString();
+
+        string[] words = normalized.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length < 2 || !words.All(word => DigitWords.ContainsKey(word) || word.All(char.IsDigit)))
+            return value;
+        return string.Concat(words.Select(word => DigitWords.TryGetValue(word, out string digit) ? digit : word));
+    }
+
     public static VoiceRouter Instance { get; private set; }
 
     // Последние выбранные элементы позволяют продолжать ввод и навигацию короткими командами.
@@ -83,151 +150,99 @@ public sealed class VoiceRouter : MonoBehaviour
         if (string.IsNullOrWhiteSpace(raw))
             return;
 
-        // Сначала обрабатываем открытый отчёт и помощь, затем поля и списки,
-        // после этого — действия AR-карточек.
         string phrase = raw.Trim();
         string normalized = Normalize(phrase);
         string scene = SceneManager.GetActiveScene().name;
+
+        if (VoiceHelpController.IsOpen)
+        {
+            if (IsCloseCommand(normalized, "закрой помощь", "закрой справку", "закрой подсказки"))
+                VoiceHelpController.CloseIfOpen();
+            else if (TryGetScrollDirection(normalized, out bool up))
+                VoiceHelpController.Instance.Scroll(up);
+            return;
+        }
+
+        if (IsCommand(normalized, "помощь", "справка", "команды", "подсказки", "открой помощь", "help"))
+        {
+            if (InventoryReportCapture.Active != null && InventoryReportCapture.Active.IsTakingPhoto)
+                return;
+            if (VoiceHelpController.Instance != null)
+                VoiceHelpController.Instance.Open();
+            else if (InventorySelectionController.Instance != null)
+                InventorySelectionController.Instance.ShowVoiceHelp();
+            return;
+        }
+
         if (InventoryReportCapture.Active is { } report && report != null)
         {
-            if (Has(normalized, "сделать фото", "сделай фото", "снимок")) report.TakePhoto();
-            else if (Has(normalized, "надиктовать", "надиктуй заметку", "записать заметку", "запиши заметку")) report.StartDictation();
-            else if (Has(normalized, "очистить заметку", "удалить заметку")) report.ClearNote();
-            else if (Has(normalized, "отправить отчёт", "отправить отчет", "отправь отчет", "отправь отчёт")) report.Send();
-            else if (Has(normalized, "назад", "закрыть камеру", "отмена")) report.Close();
-            return;
-        }
-        if (scene == "SampleScene" && (normalized == "камера" || normalized == "открой камеру" ||
-            normalized == "открыть камеру"))
-        {
-            var activeChecklist = InventoryChecklistController.Active;
-            InventoryReportCapture.Open(activeChecklist != null && activeChecklist.CanFinalize ? activeChecklist : null);
-            return;
-        }
-        string action = null;
-        bool containsDictatedText = IsTextEntryPhrase(normalized);
-
-        bool closeHelpCommand = Has(normalized, "закрой помощь", "закрой справку", "закрой подсказки",
-            "закрыть помощь", "закрыть подсказки", "close help");
-        if (closeHelpCommand && (VoiceHelpController.IsOpen ||
-                                 (scene == "InventorySelectionScene" && InventorySelectionController.Instance != null &&
-                                  InventorySelectionController.Instance.IsVoiceHelpVisible)))
-        {
-            if (VoiceHelpController.IsOpen)
-                VoiceHelpController.CloseIfOpen();
-            else
-                InventorySelectionController.Instance.HideVoiceHelp();
-            Report("Подсказки закрыты");
+            if (HandleReport(report, phrase, normalized, out string feedback))
+                Report(feedback);
             return;
         }
 
-        if (Has(normalized, "помощь", "справка", "команды", "подсказки", "help"))
+        if (scene == "StartScene" && FindAnyObjectByType<MainMenuManager>() is { } menu)
         {
-            if (VoiceHelpController.Instance != null)
+            if (menu.IsInstructionsOpen || menu.IsSummaryOpen)
             {
-                VoiceHelpController.Instance.Open();
-                Report("Открыты команды для текущего экрана");
-            }
-            else if (scene == "InventorySelectionScene" && InventorySelectionController.Instance != null)
-            {
-                InventorySelectionController.Instance.ShowVoiceHelp();
-                Report("Команды показаны в строке состояния");
-            }
-            else Report("В этой сцене не настроена кнопка помощи");
-            return;
-        }
-
-        if (TryHandleInput(phrase, normalized, out action))
-        {
-            Report(action);
-            return;
-        }
-
-        if (TryHandleDropdown(normalized, out action))
-        {
-            Report(action);
-            return;
-        }
-
-        if (TryHandleImagePage(normalized, out action))
-        {
-            Report(action);
-            return;
-        }
-
-        if (TryHandleCardClose(normalized, out action))
-        {
-            Report(action);
-            return;
-        }
-
-        InventoryChecklistController inventory = InventoryChecklistController.Active;
-        if (inventory != null)
-        {
-            if (Has(normalized, "вверх", "прокрути вверх", "список вверх", "листай вверх"))
-            {
-                inventory.ScrollChecklistByVoice(true);
-                Report("Список прокручен вверх");
+                if (menu.IsInstructionsOpen && IsCloseCommand(normalized, "закрой инструкцию", "закрыть инструкцию"))
+                    menu.CloseInstructions();
+                else if (menu.IsSummaryOpen && IsCloseCommand(normalized, "закрой сводку", "закрыть сводку"))
+                    menu.CloseBatchSummary();
+                else if (menu.IsSummaryOpen && TryHandleScroll(normalized, out string feedback))
+                    Report(feedback);
                 return;
             }
-            if (Has(normalized, "вниз", "прокрути вниз", "список вниз", "листай вниз"))
+            if (IsCommand(normalized, "итоговая таблица", "покажи сводку", "сводка"))
             {
-                inventory.ScrollChecklistByVoice(false);
-                Report("Список прокручен вниз");
-                return;
-            }
-            if (Has(normalized, "сохранить", "отправить проверку", "завершить проверку", "готово", "save"))
-            {
-                inventory.SaveByVoice();
-                return;
-            }
-            if (inventory.SetStatusByVoice(normalized))
-            {
-                Report("Отметка предмета обновлена");
+                menu.ShowBatchSummary();
                 return;
             }
         }
 
-        if (TryHandleScale(normalized, out action))
+        if (scene == "SampleScene" && ARCardModeSelector.ActiveDialog is { } dialog)
         {
-            Report(action);
+            if (IsCommand(normalized, "поверх экрана", "режим экрана", "оверлей"))
+                TryPressButton("поверх экрана", out _, dialog);
+            else if (IsCommand(normalized, "в пространстве", "как объект", "режим объекта"))
+                TryPressButton("в пространстве", out _, dialog);
+            else if (IsCloseCommand(normalized))
+                ARCardModeSelector.CloseDialog();
             return;
         }
 
-        if (TryHandleScroll(normalized, out action))
+        string action;
+        switch (scene)
         {
-            Report(action);
-            return;
-        }
-
-        if (scene == "StartScene" && HandleStart(normalized, out action))
-        {
-            Report(action);
-            return;
-        }
-
-        if (scene == "InventorySelectionScene" && HandleInventorySelection(normalized, out action))
-        {
-            Report(action);
-            return;
-        }
-
-        if (scene == "LoginScene" && HandleLogin(normalized, out action))
-        {
-            Report(action);
-            return;
-        }
-
-        if (scene != "LoginScene" && scene != "StartScene" && HandleARScene(normalized, out action))
-        {
-            Report(action);
-            return;
-        }
-
-        if (TryHandleCalculator(phrase, normalized, out action))
-        {
-            Report(action);
-            return;
+            case "LoginScene":
+                if (TryHandleInput(phrase, normalized, out action) ||
+                    TryHandleDropdown(normalized, out action) || HandleLogin(normalized, out action))
+                {
+                    Report(action);
+                    return;
+                }
+                break;
+            case "StartScene":
+                if (HandleStart(normalized, out action))
+                {
+                    Report(action);
+                    return;
+                }
+                break;
+            case "InventorySelectionScene":
+                if (TryHandleScroll(normalized, out action) || HandleInventorySelection(normalized, out action))
+                {
+                    Report(action);
+                    return;
+                }
+                break;
+            case "SampleScene":
+                if (HandleSampleScene(phrase, normalized, out action))
+                {
+                    Report(action);
+                    return;
+                }
+                break;
         }
 
         if (TryPressSpokenButton(normalized, out action))
@@ -236,27 +251,125 @@ public sealed class VoiceRouter : MonoBehaviour
             return;
         }
 
-        Report(containsDictatedText
-            ? "Сначала выберите поле голосом, например «ФИО» или «поиск»"
-            : "Команда не распознана. Скажите «помощь», чтобы увидеть доступные команды.");
+        Report("Команда не распознана. Скажите «помощь», чтобы увидеть команды для текущего экрана.");
     }
+
+    private bool HandleSampleScene(string raw, string phrase, out string action)
+    {
+        action = null;
+        InventoryChecklistController inventory = InventoryChecklistController.Active;
+        if (IsCommand(phrase, "камера", "открой камеру", "открыть камеру"))
+        {
+            InventoryReportCapture.Open(inventory != null && inventory.CanFinalize ? inventory : null);
+            return true;
+        }
+        if (inventory != null)
+        {
+            if (IsCommand(phrase, "сохранить", "отправить проверку", "завершить проверку", "готово", "save"))
+            {
+                inventory.SaveByVoice();
+                return true;
+            }
+            // Минус и дробная часть не должны исчезать при нормализации команды количества.
+            if (phrase.Contains("количество") && Regex.IsMatch(raw, @"(?:[−-]s*d|d[.,]d)"))
+            {
+                action = "Назовите целое количество от 0 до 100 000.";
+                return true;
+            }
+            if (inventory.HandleVoiceAnswer(phrase, out action))
+                return true;
+            if (TryGetScrollDirection(phrase, out bool up))
+            {
+                inventory.ScrollChecklistByVoice(up);
+                action = up ? "Чек-лист прокручен вверх" : "Чек-лист прокручен вниз";
+                return true;
+            }
+        }
+
+        if (IsCommand(phrase, "размести здесь", "размести карточку", "поставь здесь"))
+        {
+            action = ARCardSpawnUtility.PlaceAtScreenCenter();
+            return true;
+        }
+        if (IsCommand(phrase, "отмени размещение", "отменить размещение"))
+        {
+            ARCardSpawnUtility.DisablePlacement();
+            action = "Размещение отменено";
+            return true;
+        }
+
+        return TryHandleImagePage(phrase, out action) || TryHandleCardClose(phrase, out action) ||
+            TryHandleLock(phrase, out action) || TryHandleScale(phrase, out action) ||
+            TryHandleScroll(phrase, out action) || TryHandleCalculator(raw, phrase, out action) ||
+            HandleARScene(phrase, out action);
+    }
+
+    private static bool HandleReport(InventoryReportCapture report, string raw, string phrase, out string action)
+    {
+        action = null;
+        if (report.IsTakingPhoto)
+            return true;
+        if (report.IsCameraOpen)
+        {
+            if (IsCommand(phrase, "сделай фото", "сделать фото", "снимок", "сфотографируй"))
+            {
+                action = TryPressButton("ShutterButton", out _, report.transform) ? null : "Камера ещё не готова.";
+                return true;
+            }
+            if (IsCloseCommand(phrase, "закрой камеру", "закрыть камеру"))
+                return TryPressButton("CameraBackButton", out action, report.transform);
+            action = "Скажите «сделай фото» или «закрой камеру».";
+            return true;
+        }
+
+        Match note = Regex.Match(raw, @"^(?:(?:введи|напиши) )?(?:примечание|заметка)(?:s*:s*|s+)(.+)$",
+            RegexOptions.IgnoreCase);
+        if (note.Success)
+        {
+            action = report.TrySetVoiceNote(note.Groups[1].Value.Trim())
+                ? "Текст примечания добавлен в отчёт"
+                : "Сейчас поле примечания недоступно";
+            return true;
+        }
+
+        string control = null;
+        if (IsCommand(phrase, "еще фото", "добавь фото", "добавить фото")) control = "AddPhotoButton";
+        else if (IsCommand(phrase, "пересними", "переснять", "пересними фото")) control = "RetakeButton";
+        else if (IsCommand(phrase, "надиктуй заметку", "надиктовать заметку", "запиши заметку", "записать заметку")) control = "RecordButton";
+        else if (IsCommand(phrase, "очисти заметку", "очистить заметку", "удали заметку", "удалить заметку")) control = "PlayButton";
+        else if (IsCommand(phrase, "отправь отчет", "отправить отчет")) control = "SendButton";
+        else if (IsCloseCommand(phrase, "закрой отчет", "закрыть отчет")) control = "CloseReportButton";
+
+        if (control != null && TryPressButton(control, out action, report.transform))
+            return true;
+        action = control == null
+            ? "Скажите «помощь», чтобы увидеть команды отчёта."
+            : "Действие сейчас недоступно.";
+        return true;
+    }
+
+    private static bool IsCloseCommand(string phrase, params string[] aliases) =>
+        IsCommand(phrase, "закрыть", "закрой", "назад", "отмена") || IsCommand(phrase, aliases);
+
+    private static bool IsCommand(string phrase, params string[] aliases) =>
+        aliases.Any(alias => phrase == Normalize(alias));
 
     // Команды главного меню.
     private static bool HandleStart(string phrase, out string action)
     {
-        if (Has(phrase, "начать инвентаризацию", "выбрать инвентаризацию", "назначение", "история инвентаризаций"))
+        if (Has(phrase, "начать инвентаризацию", "начни инвентаризацию", "выбрать инвентаризацию", "описи отдела", "назначение", "история инвентаризаций"))
             return PressAny(new[] { "ScanButton", "Начать инвентаризацию", "Инвентаризация" }, out action);
         if (Has(phrase, "сканировать", "скан", "qr", "scan"))
             return PressAny(new[] { "ScanButton", "Сканировать QR" }, out action);
-        if (Has(phrase, "инструкция", "как пользоваться", "instruction"))
+        if (Has(phrase, "инструкци", "как пользоваться", "instruction"))
             return PressAny(new[] { "InstructionsButton", "Инструкция" }, out action);
-        if (Has(phrase, "синхронизировать", "синхронизация", "sync"))
+        if (Has(phrase, "синхронизировать", "синхронизируй", "синхронизация", "sync"))
             return PressAny(new[] { "SyncButton", "Синхронизировать" }, out action);
         if (Has(phrase, "вай фай", "wifi", "wi fi", "интернет"))
             return PressAny(new[] { "WifiButton", "WiFi" }, out action);
         if (Has(phrase, "usb", "юсб", "усб", "флешка"))
             return PressAny(new[] { "UsbButton", "USB" }, out action);
-        if (Has(phrase, "выход", "выйти", "завершить приложение", "exit"))
+        if (Has(phrase, "выход", "выйти", "сменить отдел", "exit"))
             return PressAny(new[] { "ExitButton", "Выход" }, out action);
         action = null;
         return false;
@@ -265,9 +378,13 @@ public sealed class VoiceRouter : MonoBehaviour
     // Команды экрана назначения: начать проверку или вернуться в главное меню.
     private static bool HandleInventorySelection(string phrase, out string action)
     {
-        if (Has(phrase, "начать инвентаризацию", "начать проверку", "приступить",
-                "сканировать первую коробку", "продолжить инвентаризацию"))
-            return PressAny(new[] { "StartInventoryButton", "Начать инвентаризацию" }, out action);
+        if (Has(phrase, "начать инвентаризацию", "начать проверку", "начни проверку", "приступить",
+                "сканировать", "сканируй", "продолжить инвентаризацию"))
+        {
+            if (!TryPressButton("StartInventoryButton", out action))
+                action = "Сейчас нет доступной описи для запуска. Проверьте назначение отдела.";
+            return true;
+        }
 
         if (Has(phrase, "вернуться в меню", "главное меню", "назад", "в меню"))
             return PressAny(new[] { "BackToMenuButton", "Вернуться в меню", "Главное меню" }, out action);
@@ -279,6 +396,9 @@ public sealed class VoiceRouter : MonoBehaviour
     // Команды авторизации и выбора отдела.
     private bool HandleLogin(string phrase, out string action)
     {
+        if (IsCommand(phrase, "склад", "офис", "офисное помещение"))
+            return TryHandleDropdown("отдел " + phrase, out action);
+
         if (Has(phrase, "отдел", "подразделение", "department"))
         {
             TMP_Dropdown dropdown = FindDropdown("DepartmentDropdown");
@@ -302,7 +422,7 @@ public sealed class VoiceRouter : MonoBehaviour
     // Команды сцены дополненной реальности и выбора карточек из меню.
     private bool HandleARScene(string phrase, out string action)
     {
-        if (Has(phrase, "сканировать", "скан", "qr", "scan"))
+        if (Has(phrase, "сканировать", "сканируй", "scan") || IsCommand(phrase, "qr", "куар", "ку ар"))
             return PressAny(new[] { "Rescan QR Button", "Сканировать QR" }, out action);
         if (Has(phrase, "главное меню", "вернуться в меню", "назад", "back"))
             return PressAny(new[] { "Main Menu Button", "Главное меню" }, out action);
@@ -328,11 +448,11 @@ public sealed class VoiceRouter : MonoBehaviour
 
         if (Has(phrase, "калькулятор", "calculator", "посчитать", "calc"))
             return SelectCardButton("Button (Calculator)", out action);
-        if (Has(phrase, "инвентаризация", "чек лист", "чеклист", "проверка коробки", "проверка шкафа"))
+        if (Has(phrase, "инвентаризац", "чек лист", "чеклист", "проверка позиции"))
             return SelectCardButton("Button (Inventory)", out action);
-        if (Has(phrase, "3d модель", "модели коробки", "трёхмерная модель", "объекты коробки"))
+        if (Has(phrase, "3d модел", "3 д модел", "три д модел", "трехмерн"))
             return SelectCardButton("Button (Box Models)", out action);
-        if (Has(phrase, "содержимое коробки", "вид коробки", "фото коробки", "коробка"))
+        if (Has(phrase, "фото мтр", "покажи фото", "изображения мтр", "фотографии позиции", "содержимое коробки", "фото коробки"))
             return SelectCardButton("Button (Cabinet)", out action);
 
         if (Has(phrase, "оверлей", "режим экрана", "overlay"))
@@ -341,16 +461,10 @@ public sealed class VoiceRouter : MonoBehaviour
             return PressAny(new[] { "объект", "Object" }, out action);
         if (Has(phrase, "карточка", "изображение"))
         {
-            action = "Назовите карточку: «калькулятор», «содержимое коробки», «3D-модели» или «инвентаризация».";
+            action = "Назовите карточку: «калькулятор», «фото МТР», «3D-модель» или «чек-лист».";
             return true;
         }
 
-        if (Has(phrase, "закрыть все", "закрой все", "убрать все карточки"))
-        {
-            CloseAllCards();
-            action = "Все AR-карточки закрыты";
-            return true;
-        }
         action = null;
         return false;
     }
@@ -362,6 +476,11 @@ public sealed class VoiceRouter : MonoBehaviour
 
         string entryValue;
         bool hasEntry = TryExtractEntryValue(raw, out entryValue);
+        if (!hasEntry && Regex.IsMatch(raw, @"^пароль(?:\s*:\s*|\s+)\S", RegexOptions.IgnoreCase))
+        {
+            entryValue = raw;
+            hasEntry = true;
+        }
         if (hasEntry)
         {
             string lowerValue = Normalize(entryValue);
@@ -369,19 +488,8 @@ public sealed class VoiceRouter : MonoBehaviour
             if (lowerValue.StartsWith("пароль ", StringComparison.Ordinal))
             {
                 target = FindInputByLabel("пароль");
-                entryValue = entryValue.Substring(entryValue.IndexOf(' ') + 1).Trim();
+                entryValue = entryValue.Substring("пароль".Length).TrimStart(' ', ':', '\t');
             }
-            else if (lowerValue.StartsWith("фио ", StringComparison.Ordinal) || lowerValue.StartsWith("имя ", StringComparison.Ordinal))
-            {
-                target = FindInputByLabel("фио");
-                entryValue = entryValue.Substring(entryValue.IndexOf(' ') + 1).Trim();
-            }
-            else if (lowerValue.StartsWith("поиск ", StringComparison.Ordinal))
-            {
-                target = FindInputByLabel("поиск");
-                entryValue = entryValue.Substring(entryValue.IndexOf(' ') + 1).Trim();
-            }
-
             target ??= GetCurrentInput();
             if (target == null)
             {
@@ -389,16 +497,17 @@ public sealed class VoiceRouter : MonoBehaviour
                 return true;
             }
 
-            target.text = entryValue;
+            target.text = IsPasswordField(target) ? ConvertSpokenDigits(entryValue) : entryValue;
             target.caretPosition = target.text.Length;
             lastInput = target;
             action = IsPasswordField(target) ? "Пароль введён голосом" : $"Текст введён в поле «{GetInputLabel(target)}»";
             return true;
         }
 
-        if (Has(phrase, "очистить поле", "очисти поле", "стереть текст", "clear field"))
+        bool clearPassword = IsCommand(phrase, "очисти пароль", "очистить пароль");
+        if (clearPassword || Has(phrase, "очистить поле", "очисти поле", "стереть текст", "clear field"))
         {
-            TMP_InputField target = GetCurrentInput();
+            TMP_InputField target = clearPassword ? FindInputByLabel("пароль") : GetCurrentInput();
             if (target != null)
             {
                 target.text = string.Empty;
@@ -422,18 +531,6 @@ public sealed class VoiceRouter : MonoBehaviour
             return true;
         }
 
-        if (Has(phrase, "фио", "имя", "пользователь", "name", "full name"))
-        {
-            TMP_InputField target = FindInputByLabel("фио");
-            if (target != null)
-            {
-                target.Select();
-                lastInput = target;
-                action = "Выбрано поле ФИО";
-                return true;
-            }
-        }
-
         if (Has(phrase, "пароль", "password"))
         {
             TMP_InputField target = FindInputByLabel("пароль");
@@ -442,18 +539,6 @@ public sealed class VoiceRouter : MonoBehaviour
                 target.Select();
                 lastInput = target;
                 action = "Выбрано поле пароля";
-                return true;
-            }
-        }
-
-        if (Has(phrase, "поиск", "найти", "search"))
-        {
-            TMP_InputField target = FindInputByLabel("поиск");
-            if (target != null)
-            {
-                target.Select();
-                lastInput = target;
-                action = "Выбрано поле поиска";
                 return true;
             }
         }
@@ -505,6 +590,8 @@ public sealed class VoiceRouter : MonoBehaviour
         if (phrase.StartsWith("выбери ", StringComparison.Ordinal) || phrase.StartsWith("отдел ", StringComparison.Ordinal))
         {
             string optionName = phrase.Substring(phrase.IndexOf(' ') + 1).Trim();
+            if (optionName.StartsWith("отдел ", StringComparison.Ordinal))
+                optionName = optionName.Substring("отдел ".Length);
             TMP_Dropdown dropdown = lastDropdown != null ? lastDropdown : FindDropdownContainingOption(optionName);
             if (dropdown == null && phrase.StartsWith("отдел ", StringComparison.Ordinal))
                 dropdown = FindDropdown("DepartmentDropdown");
@@ -543,29 +630,29 @@ public sealed class VoiceRouter : MonoBehaviour
             return true;
         }
 
-        if (reset)
-        {
-            foreach (Transform card in cards)
-                if (originalCardScales.TryGetValue(card, out Vector3 original))
-                    card.localScale = original;
-            action = "Размер карточек сброшен";
-            return true;
-        }
-
         float factor = Has(phrase, "в два раза", "вдвое", "twice") ? (enlarge ? 2f : .5f) : (enlarge ? 1.15f : .87f);
+        bool applied = false;
         foreach (Transform card in cards)
         {
+            if (card.TryGetComponent(out BoxModelGestureController model))
+            {
+                applied |= model.TryScale(factor, reset);
+                continue;
+            }
+
             if (!originalCardScales.ContainsKey(card))
                 originalCardScales[card] = card.localScale;
 
-            Vector3 next = card.localScale * factor;
-            float largestAxis = Mathf.Max(Mathf.Abs(next.x), Mathf.Abs(next.y), Mathf.Abs(next.z));
-            if (largestAxis > 2.5f) next *= 2.5f / largestAxis;
-            else if (largestAxis < .35f) next *= .35f / Mathf.Max(largestAxis, .0001f);
-            card.localScale = next;
+            Vector3 original = originalCardScales[card];
+            if (original.sqrMagnitude == 0f) continue;
+            float relativeScale = card.localScale.magnitude / original.magnitude;
+            card.localScale = reset ? original : original * Mathf.Clamp(relativeScale * factor, .35f, 2.5f);
+            applied = true;
         }
         string targetName = GetCardTargetLabel(phrase);
-        action = (enlarge ? "Увеличена карточка «" : "Уменьшена карточка «") + targetName + "»";
+        action = !applied ? "Дождитесь загрузки и открепите модель для изменения размера." :
+            reset ? "Размер карточек сброшен" :
+            (enlarge ? "Увеличена карточка «" : "Уменьшена карточка «") + targetName + "»";
         return true;
     }
 
@@ -573,24 +660,24 @@ public sealed class VoiceRouter : MonoBehaviour
     private bool TryHandleImagePage(string phrase, out string action)
     {
         action = null;
-        bool next = Has(phrase, "следующий лист", "лист следующий", "лист два", "лист 2", "страница два", "страница 2");
-        bool previous = Has(phrase, "предыдущий лист", "лист предыдущий", "лист один", "лист 1", "страница один", "страница 1");
-        if (!next && !previous)
+        bool next = IsCommand(phrase, "следующий лист", "следующее фото", "следующая фотография");
+        bool previous = IsCommand(phrase, "предыдущий лист", "предыдущее фото", "предыдущая фотография");
+        Match numbered = Regex.Match(phrase, @"^(?:нажми |покажи )?(?:лист|страница|изображение|фото) (.+)$");
+        int ordinal = 0;
+        bool hasNumber = numbered.Success && TryParseNumber(numbered.Groups[1].Value, out ordinal);
+        if (!next && !previous && !hasNumber)
             return false;
 
         ImageCardController card = FindObjectsByType<ImageCardController>(FindObjectsInactive.Include)
             .FirstOrDefault(item => item != null && item.gameObject.activeInHierarchy);
         if (card == null)
         {
-            action = "Сначала откройте карточку с изображениями коробки";
+            action = "Сначала откройте карточку с фото МТР";
             return true;
         }
 
-        bool selected = card.SelectPageFromVoice(next ? 1 : 0);
-        if (selected)
-            action = next ? "Открыт лист 2" : "Открыт лист 1";
-        else
-            action = next ? "Вторая фотография коробки не добавлена" : "Первая фотография коробки не добавлена";
+        bool selected = hasNumber ? card.SelectPageNumberFromVoice(ordinal) : card.SelectPageFromVoice(next ? 1 : 0);
+        action = selected ? "Изображение открыто" : "Такого изображения нет";
         return true;
     }
 
@@ -598,19 +685,23 @@ public sealed class VoiceRouter : MonoBehaviour
     private static bool TryHandleCardClose(string phrase, out string action)
     {
         action = null;
-        bool isCloseCommand = Has(phrase, "закрыть карточку", "закрой карточку", "закрыть панель", "закрой панель",
-            "закрой калькулятор", "закрыть калькулятор", "закрой инвентаризацию", "закрыть инвентаризацию",
-            "закрой коробку", "закрыть коробку", "закрой содержимое", "закрой модели", "закрыть модели",
-            "закрой шкаф", "закрыть шкаф", "закрой фото", "закрыть фото",
-            "close card", "close panel");
-        if (!isCloseCommand)
+        if (!Regex.IsMatch(phrase, @"^(?:закрой|закрыть|убрать|убери|close) "))
             return false;
+
+        if (Has(phrase, "все карточки", "все панели") || IsCommand(phrase, "закрой все", "закрыть все"))
+        {
+            CloseAllCards();
+            action = "Все AR-карточки закрыты";
+            return true;
+        }
 
         bool targetCalculator = Has(phrase, "калькулятор", "calc");
         bool targetInventory = Has(phrase, "инвентаризац", "чек лист", "чеклист");
         bool targetBox = Has(phrase, "короб", "шкаф", "фото", "содержимое");
         bool targetModels = Has(phrase, "модел", "3d", "трёхмер");
         bool hasTarget = targetCalculator || targetInventory || targetBox || targetModels;
+        if (!hasTarget && !Has(phrase, "карточк", "панел", "close card", "close panel"))
+            return false;
 
         var candidates = new List<GameObject>();
         foreach (CalculatorController card in FindObjectsByType<CalculatorController>(FindObjectsInactive.Include))
@@ -637,9 +728,7 @@ public sealed class VoiceRouter : MonoBehaviour
     private bool TryHandleScroll(string phrase, out string action)
     {
         action = null;
-        bool down = Has(phrase, "прокрути вниз", "листай вниз", "список вниз", "назначение вниз", "история вниз", "scroll down");
-        bool up = Has(phrase, "прокрути вверх", "листай вверх", "список вверх", "назначение вверх", "история вверх", "scroll up");
-        if (!down && !up)
+        if (!TryGetScrollDirection(phrase, out bool up))
             return false;
 
         ScrollRect[] scrolls = FindObjectsByType<ScrollRect>(FindObjectsInactive.Include)
@@ -647,9 +736,8 @@ public sealed class VoiceRouter : MonoBehaviour
             .OrderByDescending(item => item.viewport != null && item.viewport.gameObject.activeInHierarchy)
             .ToArray();
         string scene = SceneManager.GetActiveScene().name;
-        bool historyRequested = Has(phrase, "история");
-        bool assignmentRequested = Has(phrase, "назначение", "коробки", "список");
-        ScrollRect scroll = scene == "InventorySelectionScene" && (historyRequested || assignmentRequested)
+        bool historyRequested = Has(phrase, "истори");
+        ScrollRect scroll = scene == "InventorySelectionScene"
             ? scrolls.FirstOrDefault(item => item.gameObject.name.Contains(historyRequested ? "History" : "Assignment"))
             : null;
         scroll ??= scrolls.FirstOrDefault();
@@ -661,6 +749,38 @@ public sealed class VoiceRouter : MonoBehaviour
 
         scroll.verticalNormalizedPosition = Mathf.Clamp01(scroll.verticalNormalizedPosition + (up ? .28f : -.28f));
         action = up ? "Список прокручен вверх" : "Список прокручен вниз";
+        return true;
+    }
+
+    private static bool TryGetScrollDirection(string phrase, out bool up)
+    {
+        up = phrase == "вверх" || phrase.EndsWith(" вверх", StringComparison.Ordinal) || phrase == "scroll up";
+        bool down = phrase == "вниз" || phrase.EndsWith(" вниз", StringComparison.Ordinal) || phrase == "scroll down";
+        return (up || down) && (phrase == "вверх" || phrase == "вниз" ||
+            Has(phrase, "прокрут", "листай", "список", "истори", "опись", "описи", "назначение", "scroll"));
+    }
+
+    private static bool TryHandleLock(string phrase, out string action)
+    {
+        action = null;
+        Match command = Regex.Match(phrase, @"^(закрепи|закрепить|открепи|открепить)(?: (.+))?$");
+        if (!command.Success)
+            return false;
+
+        var locks = GetOpenCardTransforms(command.Groups[2].Value)
+            .SelectMany(card => card.GetComponentsInChildren<ARPanelLockButton>())
+            .Where(item => item.CanLock)
+            .Distinct()
+            .ToArray();
+        if (locks.Length == 1)
+        {
+            bool locked = command.Groups[1].Value.StartsWith("закреп", StringComparison.Ordinal);
+            locks[0].SetLocked(locked);
+            action = locked ? "Карточка закреплена" : "Карточку снова можно перемещать";
+        }
+        else action = locks.Length > 0
+            ? "Назовите карточку. Например, «закрепи калькулятор»."
+            : "Нет подходящей карточки, размещённой в пространстве.";
         return true;
     }
 
@@ -682,13 +802,13 @@ public sealed class VoiceRouter : MonoBehaviour
 
         string key = null;
         if (Has(phrase, "очистить калькулятор", "сбросить калькулятор", "стереть всё")) key = "C";
-        else if (Has(phrase, "разделить", "делить", "деление", "поделить", "÷")) key = "/";
+        else if (Has(phrase, "разделить", "делить", "деление", "поделить") || raw == "÷") key = "/";
         else if (Has(phrase, "умножить", "умножение", "times", "звёздочка")) key = "*";
         else if (Has(phrase, "плюс", "прибавить", "plus")) key = "+";
         else if (Has(phrase, "минус", "вычесть", "minus")) key = "-";
         else if (Has(phrase, "равно", "посчитать", "вычислить", "результат", "equals")) key = "=";
         else if (DigitWords.TryGetValue(phrase, out string digit)) key = digit;
-        else if (phrase.Length == 1 && "0123456789+-*/=c".Contains(phrase)) key = phrase == "c" ? "C" : phrase;
+        else if (raw.Length == 1 && "0123456789+-*/=cC".Contains(raw)) key = raw.ToUpperInvariant();
 
         if (key == null)
             return false;
@@ -887,11 +1007,12 @@ public sealed class VoiceRouter : MonoBehaviour
     }
 
     /// <summary>Находит доступную кнопку по имени объекта или тексту на ней и вызывает её событие.</summary>
-    private static bool TryPressButton(string target, out string action)
+    private static bool TryPressButton(string target, out string action, Transform scope = null)
     {
         string normalizedTarget = Normalize(target);
-        Button button = FindObjectsByType<Button>(FindObjectsInactive.Include)
-            .Where(item => item != null && item.gameObject.activeInHierarchy && item.IsInteractable())
+        var candidates = scope != null ? scope.GetComponentsInChildren<Button>() : FindObjectsByType<Button>(FindObjectsInactive.Exclude);
+        Button button = candidates
+            .Where(item => item != null && item.isActiveAndEnabled && item.IsInteractable())
             .OrderByDescending(item =>
             {
                 string name = Normalize(item.gameObject.name);
@@ -970,7 +1091,7 @@ public sealed class VoiceRouter : MonoBehaviour
     {
         if (Has(phrase, "калькулятор", "calculator")) return "Калькулятор";
         if (Has(phrase, "инвентаризац", "чек лист", "чеклист")) return "Инвентаризация";
-        if (Has(phrase, "короб", "фото", "содержимое", "вид")) return "Содержимое коробки";
+        if (Has(phrase, "короб", "фото", "содержимое", "вид")) return "Фото МТР";
         if (Has(phrase, "модел", "3d", "трёхмер")) return "3D-модели";
         return "все открытые AR";
     }
@@ -989,23 +1110,28 @@ public sealed class VoiceRouter : MonoBehaviour
     }
 
     /// <summary>Приводит текст к нижнему регистру и заменяет знаки препинания пробелами.</summary>
-    private static string Normalize(string value)
+    internal static string Normalize(string value)
     {
         if (string.IsNullOrWhiteSpace(value)) return string.Empty;
-        return Regex.Replace(value.ToLowerInvariant(), @"[^\p{L}\p{Nd}]+", " ").Trim();
+        return Regex.Replace(value.ToLowerInvariant().Replace('ё', 'е'), @"[^\p{L}\p{Nd}]+", " ").Trim();
     }
 
     /// <summary>Проверяет, содержит ли нормализованная фраза один из заданных вариантов команды.</summary>
     private static bool Has(string phrase, params string[] parts)
     {
         foreach (string part in parts)
-            if (phrase.Contains(Normalize(part))) return true;
+        {
+            string normalized = Normalize(part);
+            if (normalized.Length > 0 && phrase.Contains(normalized))
+                return true;
+        }
         return false;
     }
 
     // Показывает краткий результат команды в подсказке и журнале Unity.
     private static void Report(string action)
     {
+        if (string.IsNullOrEmpty(action)) return;
         if (VoiceHelpController.Instance != null)
             VoiceHelpController.Instance.ShowFeedback(action);
         Debug.Log("[Voice] " + action);

@@ -13,7 +13,7 @@ using Microsoft.AspNetCore.Routing;
 namespace Backend.Endpoints;
 
 /// <summary>
-/// Админские эндпоинты для управления коробками, назначениями и отчётами инвентаризации.
+/// Админские эндпоинты для управления МТР, описями и отчётами инвентаризации.
 /// </summary>
 public static class AdminInventoryEndpoints
 {
@@ -21,12 +21,34 @@ public static class AdminInventoryEndpoints
     {
         endpoints.MapGet("/api/admin/inventory/current", async (InventoryImportService imports) =>
         {
-            var current = await imports.GetCurrentAsync();
-            return Results.Ok(new { success = true, current });
+            var active = await imports.GetCurrentAsync();
+            return Results.Ok(new { success = true, active, current = active.FirstOrDefault() });
         })
         .WithTags("Admin: Inventory")
-        .WithSummary("Текущая общая инвентаризация из загруженной описи")
+        .WithSummary("Активные описи отделов")
         .Produces(200);
+
+        endpoints.MapPost("/api/admin/inventory/batches/{batchId:long}/department", async (
+            long batchId, InventoryDepartmentDto request, InventoryImportService imports) =>
+        {
+            try
+            {
+                if (!await imports.AssignCurrentDepartmentAsync(batchId, request.departmentCode))
+                    return Results.Conflict(new { success = false, message = "Опись завершена или отдел уже указан. Обновите страницу." });
+                return Results.Ok(new { success = true });
+            }
+            catch (InvalidDataException error)
+            {
+                return Results.BadRequest(new { success = false, message = error.Message });
+            }
+            catch (InvalidOperationException error)
+            {
+                return Results.Conflict(new { success = false, message = error.Message });
+            }
+        })
+        .WithTags("Admin: Inventory")
+        .WithSummary("Указать отдел для ранее загруженной активной описи")
+        .Produces(200).Produces(400).Produces(409);
 
         endpoints.MapPost("/api/admin/inventory/import/preview", async (
             HttpRequest request, InventoryImportService imports) =>
@@ -58,7 +80,7 @@ public static class AdminInventoryEndpoints
             try
             {
                 var upload = await ReadWorkbookUploadAsync(request);
-                var result = await imports.StartAsync(upload.bytes, upload.fileName);
+                var result = await imports.StartAsync(upload.bytes, upload.fileName, upload.departmentCode);
                 return Results.Ok(new
                 {
                     success = true,
@@ -81,40 +103,9 @@ public static class AdminInventoryEndpoints
         .WithSummary("Запустить общую инвентаризацию из Excel-описи")
         .Produces(200).Produces(400).Produces(409);
 
-        endpoints.MapPost("/api/admin/inventory/assignments", async (
-            InventoryAssignmentCreateDto request, InventoryRunRepository runs) =>
+        endpoints.MapGet("/api/admin/inventory/boxes", async (long? batchId, BoxRepository boxes) =>
         {
-            if (request is null || request.userId <= 0 || request.qrCodeIds is null)
-                return Results.BadRequest(new { success = false, message = "Выберите сотрудника и хотя бы одну коробку." });
-
-            try
-            {
-                var assignment = await runs.CreateAssignmentAsync(request.userId, request.qrCodeIds);
-                return Results.Ok(new
-                {
-                    success = true,
-                    id = assignment.id,
-                    clientBatchId = assignment.clientBatchId,
-                    expectedBoxCount = request.qrCodeIds.Distinct().Count(),
-                    message = $"Инвентаризация {request.qrCodeIds.Distinct().Count()} коробок назначена сотруднику."
-                });
-            }
-            catch (InvalidOperationException error)
-            {
-                return Results.Conflict(new { success = false, message = error.Message });
-            }
-            catch (ArgumentException error)
-            {
-                return Results.BadRequest(new { success = false, message = error.Message });
-            }
-        })
-        .WithTags("Admin: Inventory")
-        .WithSummary("Назначить сотруднику проверку выбранных коробок")
-        .Produces(200).Produces(400).Produces(409);
-
-        endpoints.MapGet("/api/admin/inventory/boxes", async (BoxRepository boxes) =>
-        {
-            var list = await boxes.GetAllBoxesAsync();
+            var list = await boxes.GetAllBoxesAsync(batchId);
             return Results.Ok(list);
         })
         .WithTags("Admin: Inventory")
@@ -131,7 +122,7 @@ public static class AdminInventoryEndpoints
             });
         })
         .WithTags("Admin: Inventory")
-        .WithSummary("Подсказки подразделений и складов для формы коробки")
+        .WithSummary("Подсказки подразделений и складов для карточки МТР")
         .Produces(200);
 
         endpoints.MapGet("/api/admin/inventory/boxes/{qrCodeId:long}", async (long qrCodeId, BoxRepository boxes) =>
@@ -149,19 +140,19 @@ public static class AdminInventoryEndpoints
             }
             if (photos.Count == 0 && photoAvailable)
             {
-                photos.Add(new { pageNumber = 1, caption = "Содержимое коробки", contentType = "image/jpeg", photoUrl = $"/api/inventory/box-photo?qrCode={Uri.EscapeDataString(code)}&pageNumber=1" });
+                photos.Add(new { pageNumber = 1, caption = "Фото МТР", contentType = "image/jpeg", photoUrl = $"/api/inventory/box-photo?qrCode={Uri.EscapeDataString(code)}&pageNumber=1" });
             }
 
             return Results.Ok(new { qrCodeId, qrCode = code, objectName, boxId, title, photoAvailable, modelAvailable = modelFileName != null, modelFileName, photos, items });
         })
         .WithTags("Admin: Inventory")
-        .WithSummary("Получить данные коробки, изображения, GLB и перечень позиций")
+        .WithSummary("Получить данные карточки МТР, изображения, GLB и перечень позиций")
         .Produces(200).Produces(404);
 
         endpoints.MapPut("/api/admin/inventory/boxes/{qrCodeId:long}", async (long qrCodeId, AdminBoxDto dto, BoxRepository boxes) =>
         {
             if (string.IsNullOrWhiteSpace(dto.title) || dto.items == null)
-                return Results.BadRequest(new { message = "Название коробки и перечень позиций обязательны." });
+                return Results.BadRequest(new { message = "Укажите название МТР и заполните перечень позиций." });
 
             var cleanedItems = dto.items.Select((item, index) => new AdminChecklistItemDto
             {
@@ -191,7 +182,7 @@ public static class AdminInventoryEndpoints
                 }.Any(value => value?.Length > 200)))
                 return Results.BadRequest(new { message = "Значения полей бланка не должны превышать 200 символов." });
             if (cleanedItems.GroupBy(item => item.name, StringComparer.OrdinalIgnoreCase).Any(g => g.Count() > 1))
-                return Results.BadRequest(new { message = "Названия позиций в одной коробке не должны повторяться." });
+                return Results.BadRequest(new { message = "Названия позиций в одной карточке МТР должны различаться." });
 
             var photoUploads = new List<(int page, byte[] bytes, string type, string caption)>();
             var requestedPhotos = dto.photos ?? new List<AdminBoxPhotoDto>();
@@ -212,7 +203,7 @@ public static class AdminInventoryEndpoints
                 if (req.contentType is not ("image/jpeg" or "image/png" or "image/webp"))
                     return Results.BadRequest(new { message = "Поддерживаются JPEG, PNG и WebP" });
 
-                photoUploads.Add((req.pageNumber, bytes, req.contentType!, string.IsNullOrWhiteSpace(req.caption) ? $"Содержимое коробки · {req.pageNumber}" : req.caption.Trim()));
+                photoUploads.Add((req.pageNumber, bytes, req.contentType!, string.IsNullOrWhiteSpace(req.caption) ? $"Фото МТР · {req.pageNumber}" : req.caption.Trim()));
             }
 
             if (photoUploads.Count == 0 && !string.IsNullOrWhiteSpace(dto.photoBase64))
@@ -224,7 +215,7 @@ public static class AdminInventoryEndpoints
                         return Results.BadRequest(new { message = "Фотография должна быть не больше 8 МБ" });
                     if (dto.photoContentType is not ("image/jpeg" or "image/png" or "image/webp"))
                         return Results.BadRequest(new { message = "Поддерживаются JPEG, PNG и WebP" });
-                    photoUploads.Add((1, bytes, dto.photoContentType!, "Содержимое коробки"));
+                    photoUploads.Add((1, bytes, dto.photoContentType!, "Фото МТР"));
                 }
                 catch (FormatException) { return Results.BadRequest(new { message = "Файл фотографии повреждён" }); }
             }
@@ -253,7 +244,7 @@ public static class AdminInventoryEndpoints
                 if (result is null)
                     return Results.NotFound(new { message = "QR-код не найден" });
 
-                return Results.Ok(new { success = true, message = "Данные коробки сохранены" });
+                return Results.Ok(new { success = true, message = "Данные МТР сохранены" });
             }
             catch (InvalidOperationException ex)
             {
@@ -261,19 +252,19 @@ public static class AdminInventoryEndpoints
             }
         })
         .WithTags("Admin: Inventory")
-        .WithSummary("Создать или обновить коробку, изображения, GLB-модель и перечень")
+        .WithSummary("Создать или обновить карточку МТР, изображения, GLB-модель и перечень")
         .Produces(200).Produces(400).Produces(404);
 
         endpoints.MapDelete("/api/admin/inventory/boxes/{qrCodeId:long}", async (long qrCodeId, QrDeletionRepository qrDeletion) =>
         {
             var deletion = await qrDeletion.DeleteQrAndDependenciesAsync(qrCodeId, requireBox: true);
             if (!deletion.QrFound || !deletion.BoxFound)
-                return Results.NotFound(new { success = false, message = "Коробка не найдена." });
+                return Results.NotFound(new { success = false, message = "Карточка МТР не найдена." });
 
             return Results.Ok(new
             {
                 success = true,
-                message = "Коробка, её QR-код и история удалены.",
+                message = "Карточка МТР, её QR-код и история удалены.",
                 deletion.DeletedRunItems,
                 deletion.DeletedRuns,
                 deletion.DeletedChecklistItems,
@@ -282,7 +273,7 @@ public static class AdminInventoryEndpoints
             });
         })
         .WithTags("Admin: Inventory")
-        .WithSummary("Полностью удалить коробку вместе с QR-кодом и историей")
+        .WithSummary("Полностью удалить карточку МТР вместе с QR-кодом и историей")
         .Produces(200).Produces(404);
 
         // --- Эндпоинты просмотра отчётов ---
@@ -329,7 +320,12 @@ public static class AdminInventoryEndpoints
         .WithSummary("Получить фото или голосовое сообщение инвентаризации")
         .Produces(200).Produces(404);
 
-        // Общие проверки связывают все коробки, которые сотрудник прошёл за один запуск.
+        // Общая проверка связывает все позиции одной загруженной описи.
+        endpoints.MapGet("/api/admin/inventory/batches/options", async (InventoryRunRepository runRepo) =>
+            Results.Ok(await runRepo.GetBatchOptionsAsync()))
+        .WithTags("Admin: Inventory")
+        .WithSummary("Список описей для фильтров МТР и QR-кодов");
+
         endpoints.MapGet("/api/admin/inventory/batches", async (int? limit, InventoryRunRepository runRepo) =>
         {
             var batches = await runRepo.GetBatchesAsync(limit ?? 100);
@@ -375,7 +371,7 @@ public static class AdminInventoryEndpoints
     }
 
     /// <summary>Читает загруженную книгу и дополнительные значения формы, не меняя файл на диске.</summary>
-    private static async Task<(byte[] bytes, string fileName)> ReadWorkbookUploadAsync(HttpRequest request)
+    private static async Task<(byte[] bytes, string fileName, string departmentCode)> ReadWorkbookUploadAsync(HttpRequest request)
     {
         if (!request.HasFormContentType)
             throw new InvalidDataException("Отправьте Excel-файл через форму загрузки.");
@@ -391,6 +387,6 @@ public static class AdminInventoryEndpoints
 
         await using var stream = new MemoryStream((int)file.Length);
         await file.CopyToAsync(stream);
-        return (stream.ToArray(), Path.GetFileName(file.FileName));
+        return (stream.ToArray(), Path.GetFileName(file.FileName), form["departmentCode"].ToString());
     }
 }

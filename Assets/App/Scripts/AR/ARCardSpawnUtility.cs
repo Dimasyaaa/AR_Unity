@@ -1,5 +1,8 @@
+using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
+using UnityEngine.XR.ARFoundation;
+using UnityEngine.XR.ARSubsystems;
 using UnityEngine.XR.Templates.AR;
 using UnityEngine.XR.Interaction.Toolkit.Samples.StarterAssets;
 using UnityEngine.UI;
@@ -9,6 +12,7 @@ public static class ARCardSpawnUtility
 {
     private static ObjectSpawner activeSpawner;
     private static GameObject selectedPrefab;
+    private static readonly List<ARRaycastHit> placementHits = new();
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     private static void StartWithPlacementDisabled()
@@ -95,6 +99,22 @@ public static class ARCardSpawnUtility
             placementTrigger.enabled = false;
 
         HideObjectMenu();
+    }
+
+    internal static string PlaceAtScreenCenter()
+    {
+        if (activeSpawner == null || selectedPrefab == null)
+            return "Сначала выберите карточку для размещения в пространстве.";
+
+        var raycast = Object.FindAnyObjectByType<ARRaycastManager>();
+        var center = new Vector2(Screen.width * .5f, Screen.height * .5f);
+        if (raycast == null || !raycast.Raycast(center, placementHits, TrackableType.PlaneWithinPolygon))
+            return "Наведите центр экрана на распознанную поверхность и повторите команду.";
+
+        Pose pose = placementHits[0].pose;
+        return activeSpawner.TrySpawnObject(pose.position, pose.up)
+            ? "Карточка размещена"
+            : "Не удалось разместить карточку. Попробуйте другую поверхность.";
     }
 
     private static void HideObjectMenu()

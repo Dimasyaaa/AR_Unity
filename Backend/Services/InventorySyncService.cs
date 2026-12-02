@@ -65,6 +65,10 @@ public class InventorySyncService
             throw new ArgumentException("Проверка пропущена: отсутствует clientRunId.");
         if (run.userId < 0 || run.userId > int.MaxValue || string.IsNullOrWhiteSpace(run.qrCode))
             throw new ArgumentException("Проверка пропущена: некорректный пользователь или QR.");
+        string? departmentCode = string.IsNullOrEmpty(run.departmentCode) ? null : run.departmentCode;
+        if (departmentCode != null && (!InventoryDepartments.IsValid(departmentCode) ||
+            run.userId != 0 || !run.clientBatchId.HasValue))
+            throw new ArgumentException("Проверка пропущена: некорректный отдел или опись.");
         if (run.items == null || run.items.Count == 0)
             throw new ArgumentException("Проверка пропущена: список предметов пуст.");
 
@@ -96,10 +100,10 @@ public class InventorySyncService
             return SaveRunResult.Duplicate;
         }
 
-        // 5. Проверка, что пользователь существует и активен
+        // Ранее сохранённые персональные отчёты сверяем с архивом учётных записей.
         if (run.userId > 0)
         {
-            await using var userCmd = new NpgsqlCommand("SELECT 1 FROM users WHERE id = @userId AND is_active = TRUE", conn, transaction);
+            await using var userCmd = new NpgsqlCommand("SELECT 1 FROM inventory_archive.users WHERE id = @userId AND is_active = TRUE", conn, transaction);
             userCmd.Parameters.AddWithValue("userId", run.userId);
             if (await userCmd.ExecuteScalarAsync() is null)
                 throw new ArgumentException("Проверка пропущена: сотрудник не найден или отключён.");
@@ -109,7 +113,7 @@ public class InventorySyncService
         // Запрос оставлен здесь, чтобы искать QR и читать профиль атомарно с сохранением результата.
         await using var boxCmd = new NpgsqlCommand(@"
             SELECT c.id, q.id, c.title
-            FROM boxes c
+            FROM materials c
             JOIN qr_codes q ON q.id = c.qr_code_id
             WHERE q.code = ANY(@codes) AND q.is_active = TRUE AND c.is_active = TRUE
             LIMIT 1", conn, transaction);
@@ -119,45 +123,12 @@ public class InventorySyncService
 
         await using var cabReader = await boxCmd.ExecuteReaderAsync();
         if (!await cabReader.ReadAsync())
-            throw new ArgumentException("Проверка пропущена: коробка для QR не найдена.");
+            throw new ArgumentException("Проверка пропущена: для QR-кода не найдена карточка МТР.");
         
         long boxId = cabReader.GetInt64(0);
         long qrCodeId = cabReader.GetInt64(1);
         string boxTitle = cabReader.GetString(2);
         await cabReader.CloseAsync();
-
-        // 7. Получаем названия предметов чек-листа для снапшота
-        var requestedIds = run.items.Select(item => item.itemId).ToArray();
-        var itemNames = new Dictionary<long, string>();
-        var expectedQuantities = new Dictionary<long, int>();
-        
-        await using var itemCmd = new NpgsqlCommand(@"
-            SELECT id, name, expected_quantity
-            FROM box_items
-            WHERE box_id = @boxId AND is_active = TRUE AND id = ANY(@itemIds)", conn, transaction);
-        itemCmd.Parameters.AddWithValue("boxId", boxId);
-        itemCmd.Parameters.AddWithValue("itemIds", requestedIds);
-        
-        await using var itemReader = await itemCmd.ExecuteReaderAsync();
-        while (await itemReader.ReadAsync())
-        {
-            long itemId = itemReader.GetInt64(0);
-            itemNames[itemId] = itemReader.GetString(1);
-            expectedQuantities[itemId] = itemReader.GetInt32(2);
-        }
-        await itemReader.CloseAsync();
-
-        // Проверяем, что все запрошенные предметы найдены
-        if (itemNames.Count != requestedIds.Length)
-            throw new ArgumentException("Проверка пропущена: перечень коробки изменился, обновите данные в приложении.");
-
-        // Убедимся, что приложение отправило все позиции активного перечня коробки.
-        await using var countCmd = new NpgsqlCommand(@"
-            SELECT COUNT(*) FROM box_items
-            WHERE box_id = @boxId AND is_active = TRUE", conn, transaction);
-        countCmd.Parameters.AddWithValue("boxId", boxId);
-        if (Convert.ToInt64(await countCmd.ExecuteScalarAsync()) != requestedIds.Length)
-            throw new ArgumentException("Проверка пропущена: в сохранённом списке коробки отсутствуют позиции.");
 
         // 8. Парсинг времени
         var startedAt = TimeHelper.ParseTime(run.startedAt, DateTimeOffset.UtcNow);
@@ -173,16 +144,45 @@ public class InventorySyncService
         {
             batchId = await _runRepository.GetOrCreateBatchIdAsync(
                 conn, transaction, clientBatchId, (int)run.userId,
-                run.expectedBoxCount!.Value, startedAt.UtcDateTime);
+                run.expectedBoxCount!.Value, startedAt.UtcDateTime, departmentCode);
             if (batchId is null)
                 throw new ArgumentException("Проверка пропущена: параметры общей инвентаризации не совпадают.");
 
             if (!await _runRepository.IsQrAllowedInBatchAsync(conn, transaction, batchId.Value, qrCodeId))
-                throw new ArgumentException("Эта коробка не включена в назначенную сотруднику инвентаризацию.");
+                throw new ArgumentException("Этой позиции МТР нет в назначенной описи.");
 
             if (await _runRepository.BatchAlreadyContainsQrAsync(conn, transaction, batchId.Value, qrCodeId))
-                throw new ArgumentException("Эта коробка уже проверена в текущей общей инвентаризации.");
+                throw new ArgumentException("Эта позиция МТР уже проверена в текущей описи.");
         }
+
+        // Для импортированной строки используем реквизиты её описи.
+        // Старые отчёты сверяем по сохранённому справочнику МТР.
+        var itemNames = new Dictionary<long, string>();
+        var expectedQuantities = new Dictionary<long, int>();
+        await using var itemCmd = new NpgsqlCommand(@"
+            SELECT item.id, COALESCE(assigned.position_data->>'itemName', item.name),
+                   COALESCE((assigned.position_data->>'accountingQuantity')::INT, item.expected_quantity)
+            FROM material_items item
+            LEFT JOIN inventory_batch_materials assigned ON assigned.inventory_batch_id = @batchId
+                AND assigned.qr_code_id = @qrCodeId
+            WHERE item.material_id = @boxId
+              AND CASE WHEN assigned.position_data IS NULL THEN item.is_active
+                       ELSE item.id = (assigned.position_data->>'itemId')::BIGINT END", conn, transaction);
+        itemCmd.Parameters.AddWithValue("boxId", boxId);
+        itemCmd.Parameters.AddWithValue("qrCodeId", qrCodeId);
+        itemCmd.Parameters.Add("batchId", NpgsqlTypes.NpgsqlDbType.Bigint).Value = (object?)batchId ?? DBNull.Value;
+
+        await using var itemReader = await itemCmd.ExecuteReaderAsync();
+        while (await itemReader.ReadAsync())
+        {
+            long itemId = itemReader.GetInt64(0);
+            itemNames[itemId] = itemReader.GetString(1);
+            expectedQuantities[itemId] = itemReader.GetInt32(2);
+        }
+        await itemReader.CloseAsync();
+
+        if (itemNames.Count != run.items.Count || run.items.Any(item => !itemNames.ContainsKey(item.itemId)))
+            throw new ArgumentException("Проверка пропущена: перечень МТР отличается от описи. Обновите данные в приложении.");
 
         long inventoryRunId = await _runRepository.CreateRunAsync(
             conn, transaction, run.clientRunId, boxId, (int)run.userId, qrCodeId,
@@ -235,10 +235,11 @@ public class InventorySyncService
             (item.actualQuantity is null && item.status == "missing"));
         int partial = run.items.Count - present - missing;
         await using var logCmd = new NpgsqlCommand(@"
-            INSERT INTO inventory_sessions (user_id, qr_code_id, action, comment, action_time)
-            VALUES (NULLIF(@userId, 0), @qrCodeId, 'inventory', @comment, @completedAt)", conn, transaction);
+            INSERT INTO inventory_sessions (legacy_user_id, department_code, qr_code_id, action, comment, action_time)
+            VALUES (NULLIF(@userId, 0), @departmentCode, @qrCodeId, 'inventory', @comment, @completedAt)", conn, transaction);
         
         logCmd.Parameters.AddWithValue("userId", run.userId);
+        logCmd.Parameters.Add("departmentCode", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)departmentCode ?? DBNull.Value;
         logCmd.Parameters.AddWithValue("qrCodeId", qrCodeId);
         logCmd.Parameters.AddWithValue("comment", $"Инвентаризация «{boxTitle}»: есть {present}, частично {partial}, нет {missing}");
         logCmd.Parameters.AddWithValue("completedAt", completedAt.UtcDateTime);

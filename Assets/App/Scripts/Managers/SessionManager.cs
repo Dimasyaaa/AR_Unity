@@ -1,28 +1,30 @@
-/// <summary>
-/// Хранит ID и имя вошедшего пользователя до завершения приложения.
-/// Статический класс сохраняет их при переходах между сценами, но не записывает на диск.
-/// </summary>
+/// <summary>Хранит выбранный отдел до выхода или закрытия приложения.</summary>
 public static class SessionManager
 {
-    // Переключатель режимов: false — общая опись без входа, true — прежний вход сотрудника.
-    // Для возврата авторизации установите true и включите LoginScene в Build Settings.
-    public const bool AuthenticationEnabled = false;
+    public static string DepartmentCode { get; private set; }
+    public static string DepartmentName { get; private set; }
+    public static bool IsLoggedIn => !string.IsNullOrEmpty(DepartmentCode);
 
-    // Ноль — общий терминал; отрицательное значение означает, что вход в старом режиме не выполнен.
-    public static int UserId { get; private set; } = AuthenticationEnabled ? -1 : 0;
+    // В журнале и отчётах ноль означает работу без персонального пользователя.
+    public static int UserId => IsLoggedIn ? 0 : -1;
 
-    /// <summary>Имя сотрудника или подпись общего режима в главном меню.</summary>
-    public static string FullName { get; private set; } = AuthenticationEnabled ? "" : "Общий терминал";
-
-    /// <summary>В общем режиме вход не требуется; старое правило оставлено для обратного переключения.</summary>
-    public static bool IsLoggedIn => !AuthenticationEnabled || UserId > 0;
-    // Старая проверка для режима с авторизацией: public static bool IsLoggedIn => UserId > 0;
-
-    /// <summary>Сохраняет данные пользователя после успешной проверки логина локальной базой.</summary>
-    public static void SetUser(int userId, string fullName)
+    public static string GetDepartmentCode(string department) => department switch
     {
-        UserId = userId;
-        FullName = fullName;
+        "Склад" => "warehouse",
+        "Офисное помещение" => "office",
+        _ => null
+    };
+
+    public static void SetDepartment(string departmentCode, string department)
+    {
+        DepartmentCode = departmentCode;
+        DepartmentName = department;
     }
 
+    public static void SignOut()
+    {
+        DepartmentCode = null;
+        DepartmentName = null;
+        GameDataManager.LastScannedQR = null;
+    }
 }

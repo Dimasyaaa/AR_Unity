@@ -1,72 +1,152 @@
 // Загрузка описи, проверка распознанных строк и запуск общей проверки в AR-приложении.
 let selectedInventoryFile = null;
 let inventoryPreviewRows = [];
-let currentInventory = null;
+let activeInventories = null;
+let activeInventoryRequest = 0;
 let inventoryImportInProgress = false;
+let inventoryDepartmentCode = '';
+let inventoryToAssignId = null;
 
-// Загружает состояние общей описи и блокирует повторный запуск, пока она не завершена.
+// Показывает, какие отделы могут принять новую опись.
 async function loadCurrentInventory() {
-  const title = document.getElementById('current-inventory-title');
-  const details = document.getElementById('current-inventory-details');
+  const list = document.getElementById('current-inventory-list');
   const startButton = document.getElementById('open-inventory-import');
-  if (!title || !details) return;
+  const request = ++activeInventoryRequest;
 
   try {
     const response = await fetch(`${API}/api/admin/inventory/current`, { cache: 'no-store' });
     const data = await response.json();
     if (!response.ok) throw new Error(data.message || 'Сервер не вернул состояние описи.');
 
-    currentInventory = data.current || null;
-    if (!currentInventory) {
-      title.textContent = 'Активной описи пока нет';
-      details.textContent = 'Прикрепите файл Excel, чтобы передать список материальных ценностей в AR-приложение.';
-      if (startButton) {
-        startButton.disabled = false;
-        startButton.textContent = 'Начать инвентаризацию';
-      }
-      return;
-    }
+    if (request !== activeInventoryRequest) return;
+    activeInventories = data.active;
+    updateDepartmentOptions();
+    startButton.disabled = !availableDepartments().length;
+    startButton.textContent = startButton.disabled ? 'Оба отдела уже проводят инвентаризацию' : 'Начать инвентаризацию';
 
-    const done = Number(currentInventory.completedPositionCount) || 0;
-    const total = Number(currentInventory.expectedPositionCount) || 0;
-    title.textContent = currentInventory.title || 'Инвентаризация выполняется';
-    details.textContent = `${currentInventory.fileName || 'Excel-опись'} · Проверено ${done} из ${total} позиций`;
-    if (startButton) {
-      startButton.disabled = true;
-      startButton.textContent = 'Опись уже передана в AR-приложение';
-    }
+    const activeByDepartment = new Map(activeInventories.map(batch => [batch.departmentCode, batch]));
+    const cards = departmentOptions().map(option =>
+      renderCurrentInventory(option.textContent, activeByDepartment.get(option.value)));
+    activeInventories.filter(batch => !batch.departmentCode)
+      .forEach(batch => cards.push(renderCurrentInventory('Отдел не указан', batch)));
+    list.innerHTML = cards.join('');
   } catch (error) {
-    currentInventory = null;
-    title.textContent = 'Не удалось проверить состояние описи';
-    details.textContent = error.message;
-    if (startButton) startButton.disabled = true;
+    if (request !== activeInventoryRequest) return;
+    activeInventories = null;
+    updateDepartmentOptions();
+    list.innerHTML = `<p class="hint">Не удалось загрузить описи: ${escapeHtml(error.message)}</p>`;
+    startButton.disabled = true;
   }
 }
 
-// Открывает шаг выбора файла, только если другой общей инвентаризации ещё нет.
-function showInventoryImport() {
-  if (currentInventory) {
-    toast('Сначала завершите текущую инвентаризацию.', 'error');
+function departmentOptions() {
+  return Array.from(document.getElementById('inventory-department').options).filter(option => option.value);
+}
+
+function isDepartmentAvailable(code) {
+  return Boolean(activeInventories && code && !activeInventories.some(batch => batch.departmentCode === code));
+}
+
+function availableDepartments() {
+  return departmentOptions().filter(option => isDepartmentAvailable(option.value));
+}
+
+function updateDepartmentOptions() {
+  const select = document.getElementById('inventory-department');
+  departmentOptions().forEach(option => { option.disabled = !isDepartmentAvailable(option.value); });
+  if (select.selectedOptions[0]?.disabled) select.value = '';
+  document.getElementById('inventory-department-next').disabled = !availableDepartments().length;
+}
+
+function renderCurrentInventory(department, batch) {
+  const canAssign = batch && !batch.departmentCode && availableDepartments().length;
+  const done = Number(batch?.completedPositionCount) || 0;
+  const total = Number(batch?.expectedPositionCount) || 0;
+  return `<article class="current-inventory-card">
+    <div>
+      <span class="eyebrow">${escapeHtml(department)}</span>
+      <h3>${escapeHtml(batch?.title || 'Активной описи нет')}</h3>
+      <p class="hint">${batch ? `Проверено ${done} из ${total} позиций` : 'Можно назначить новую опись.'}</p>
+    </div>
+    ${canAssign ? `<button class="btn btn-secondary" type="button" onclick="showInventoryImport(${Number(batch.id)})">Указать отдел</button>` : ''}
+  </article>`;
+}
+
+// Для новой описи отдел выбирается до файла. Старой описи можно указать отдел отдельно.
+function showInventoryImport(batchId = null) {
+  if (inventoryImportInProgress) return;
+  if (!availableDepartments().length) {
+    toast('Сейчас нет свободного отдела для новой описи.', 'error');
     return;
   }
 
+  inventoryToAssignId = batchId;
+  inventoryDepartmentCode = '';
+  clearInventoryFile();
+  document.getElementById('inventory-department').value = '';
+  document.getElementById('inventory-import-heading').textContent = 'Выберите отдел';
+  document.getElementById('inventory-department-next').textContent = inventoryToAssignId ? 'Назначить отдел' : 'Продолжить';
+  document.getElementById('inventory-department-step').hidden = false;
+  document.getElementById('inventory-file-step').hidden = true;
   const workflow = document.getElementById('inventory-import-workflow');
   if (workflow) {
     workflow.hidden = false;
     workflow.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    document.getElementById('inventory-department').focus({ preventScroll: true });
+  }
+}
+
+async function confirmInventoryDepartment() {
+  if (inventoryImportInProgress) return;
+  const select = document.getElementById('inventory-department');
+  if (!select.reportValidity()) return;
+  if (!isDepartmentAvailable(select.value)) {
+    toast('Этот отдел уже проводит инвентаризацию.', 'error');
+    return;
+  }
+
+  inventoryDepartmentCode = select.value;
+  if (!inventoryToAssignId) {
+    document.getElementById('inventory-file-department').textContent = select.selectedOptions[0].textContent;
+    document.getElementById('inventory-import-heading').textContent = 'Прикрепите Excel-опись';
+    document.getElementById('inventory-department-step').hidden = true;
+    document.getElementById('inventory-file-step').hidden = false;
+    return;
+  }
+
+  inventoryImportInProgress = true;
+  try {
+    const response = await fetch(`${API}/api/admin/inventory/batches/${inventoryToAssignId}/department`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ departmentCode: inventoryDepartmentCode })
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.message || 'Не удалось назначить отдел.');
+
+    document.getElementById('inventory-import-workflow').hidden = true;
+    toast('Опись назначена выбранному отделу.');
+    await loadCurrentInventory();
+  } catch (error) {
+    toast(error.message, 'error');
+  } finally {
+    inventoryImportInProgress = false;
   }
 }
 
 // Скрывает выбор описи без изменений в базе данных.
 function hideInventoryImport() {
+  if (inventoryImportInProgress) return;
   const workflow = document.getElementById('inventory-import-workflow');
   if (workflow) workflow.hidden = true;
   clearInventoryFile();
+  inventoryDepartmentCode = '';
+  inventoryToAssignId = null;
 }
 
 // Отправляет файл на предварительную проверку и показывает распознанные строки.
 async function previewInventoryFile(file) {
-  if (!file) return;
+  if (!file || !inventoryDepartmentCode || inventoryImportInProgress) return;
   if (!file.name.toLowerCase().endsWith('.xlsx')) {
     toast('Выберите опись Excel в формате .xlsx.', 'error');
     clearInventoryFile();
@@ -90,6 +170,7 @@ async function previewInventoryFile(file) {
   try {
     const response = await fetch(`${API}/api/admin/inventory/import/preview`, { method: 'POST', body: form });
     const data = await response.json();
+    if (selectedInventoryFile !== file) return;
     if (!response.ok) throw new Error(data.message || 'Не удалось прочитать Excel-файл.');
 
     inventoryPreviewRows = Array.isArray(data.rows) ? data.rows : [];
@@ -102,6 +183,7 @@ async function previewInventoryFile(file) {
       await startInventoryFromFile();
     }
   } catch (error) {
+    if (selectedInventoryFile !== file) return;
     if (status) status.textContent = error.message;
     toast('Не удалось загрузить опись: ' + error.message, 'error');
   }
@@ -164,15 +246,19 @@ function updateInventoryImportValidation() {
     }
   });
 
-  const isValid = inventoryPreviewRows.length > 0 && invalidRows === 0 && !currentInventory && !inventoryImportInProgress;
+  const isValid = inventoryPreviewRows.length > 0 && invalidRows === 0 &&
+    isDepartmentAvailable(inventoryDepartmentCode) && !inventoryImportInProgress;
   if (invalidRows > 0 && status)
     status.textContent = `Исправьте опись: обязательные данные отсутствуют или QR повторяется в ${invalidRows} строках.`;
+  else if (inventoryPreviewRows.length > 0 && !inventoryImportInProgress &&
+    !isDepartmentAvailable(inventoryDepartmentCode) && status)
+    status.textContent = 'Отдел недоступен. Выберите другой отдел или обновите страницу.';
   return isValid;
 }
 
 // Создаёт общую инвентаризацию и передаёт её список QR-кодов приложению.
 async function startInventoryFromFile() {
-  if (!selectedInventoryFile || inventoryImportInProgress) return;
+  if (!selectedInventoryFile || !inventoryDepartmentCode || inventoryImportInProgress) return;
   if (!updateInventoryImportValidation()) return;
 
   inventoryImportInProgress = true;
@@ -180,10 +266,14 @@ async function startInventoryFromFile() {
   if (status) status.textContent = 'Передаём опись в AR-приложение…';
   const form = new FormData();
   form.append('file', selectedInventoryFile);
+  form.append('departmentCode', inventoryDepartmentCode);
   try {
     const response = await fetch(`${API}/api/admin/inventory/import/start`, { method: 'POST', body: form });
     const data = await response.json();
-    if (!response.ok) throw new Error(data.message || 'Сервер не смог запустить инвентаризацию.');
+    if (!response.ok) {
+      if (response.status === 409) await loadCurrentInventory();
+      throw new Error(data.message || 'Сервер не смог запустить инвентаризацию.');
+    }
 
     toast(data.message || 'Инвентаризация передана в AR-приложение.');
     const workflow = document.getElementById('inventory-import-workflow');
@@ -214,6 +304,7 @@ function clearInventoryFile() {
 // Обработчики, вызываемые кнопками и полем выбора в HTML.
 window.loadCurrentInventory = loadCurrentInventory;
 window.showInventoryImport = showInventoryImport;
+window.confirmInventoryDepartment = confirmInventoryDepartment;
 window.hideInventoryImport = hideInventoryImport;
 window.previewInventoryFile = previewInventoryFile;
 window.startInventoryFromFile = startInventoryFromFile;

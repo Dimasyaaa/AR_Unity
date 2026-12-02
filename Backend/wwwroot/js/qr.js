@@ -1,5 +1,6 @@
 // Раздел создания и обслуживания QR-этикеток материальных ценностей.
 let qrData = [];
+let qrListRequest;
 let qrLegacyEdit = false;
 let qrPreviewTimer = null;
 let qrPreviewRequestId = 0;
@@ -15,13 +16,20 @@ function parseInventoryQrPayload(value) {
 }
 
 // Загружает QR-коды с сервера, чтобы показать их реквизиты и действия.
-async function loadQr() {
+async function loadQr(refreshFilter = true) {
+  const select = document.getElementById('qr-inventory-filter');
+  qrListRequest?.abort();
+  const request = new AbortController();
+  qrListRequest = request;
   try {
-    const response = await fetch(`${API}/api/admin/qr`);
+    if (refreshFilter) await loadInventoryFilter(select, request.signal);
+    const query = select.value ? `?batchId=${encodeURIComponent(select.value)}` : '';
+    const response = await fetch(`${API}/api/admin/qr${query}`, { signal: request.signal });
     if (!response.ok) throw new Error('Сервер не вернул список QR-кодов.');
     qrData = await response.json();
     renderQr();
   } catch (error) {
+    if (error.name === 'AbortError') return;
     toast('Ошибка загрузки: ' + error.message, 'error');
   }
 }
@@ -285,6 +293,7 @@ window.printQrPreview = printQrPreview;
 window.deleteQr = deleteQr;
 
 document.getElementById('search-qr')?.addEventListener('input', renderQr);
+document.getElementById('qr-inventory-filter')?.addEventListener('change', () => loadQr(false));
 document.getElementById('qr-ens-code')?.addEventListener('input', updateQrPayloadPreview);
 document.getElementById('qr-accounting-quantity')?.addEventListener('input', updateQrPayloadPreview);
 window.addEventListener('beforeunload', () => {

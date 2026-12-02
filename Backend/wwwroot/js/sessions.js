@@ -1,4 +1,4 @@
-// Журнал действий сотрудников: загрузка, фильтрация и удаление записей.
+// Журнал действий по отделам: загрузка, фильтрация и удаление записей.
 let adminSessionsData = [];
 let sessionsLoadInFlight = false;
 
@@ -39,13 +39,13 @@ function renderSessions() {
   const rows = adminSessionsData.filter(session => {
     const action = String(session.action || '').toLowerCase();
     const matchesAction = actionFilter === 'all' || action === actionFilter;
-    const matchesSearch = !search || [session.userFullName, session.userDepartment, session.qrCode, session.qrObjectName, session.comment]
+    const matchesSearch = !search || [session.department, session.qrCode, session.qrObjectName, session.comment]
       .some(value => String(value || '').toLocaleLowerCase('ru-RU').includes(search));
     return matchesAction && matchesSearch;
   });
 
   if (!rows.length) {
-    tbody.innerHTML = `<tr><td colspan="8" class="empty">${adminSessionsData.length ? 'По выбранному фильтру записей нет' : 'Нет событий'}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="7" class="empty">${adminSessionsData.length ? 'По выбранному фильтру записей нет' : 'Нет событий'}</td></tr>`;
     return;
   }
 
@@ -55,8 +55,7 @@ function renderSessions() {
     return `
       <tr>
         <td>${formatDateTime(s.actionTime)}</td>
-        <td>${escapeHtml(s.userFullName || '--')}</td>
-        <td>${escapeHtml(s.userDepartment || '--')}</td>
+        <td>${escapeHtml(s.department || '—')}</td>
         <td><span class="badge ${presentation.badge}">${escapeHtml(presentation.label)}</span></td>
         <td>${s.qrCode ? '<code>' + escapeHtml(s.qrCode) + '</code>' : '--'}</td>
         <td>${s.qrObjectName ? escapeHtml(s.qrObjectName) : '--'}</td>

@@ -41,6 +41,21 @@ function escapeHtml(s) {
   }[c]));
 }
 
+// Обновляет список описей и сохраняет выбранную опись, если она ещё есть в списке.
+async function loadInventoryFilter(select, signal) {
+  const response = await fetch(`${API}/api/admin/inventory/batches/options`, { signal });
+  if (!response.ok) throw new Error('Сервер не вернул список описей.');
+
+  const previous = select.value;
+  const batches = await response.json();
+  select.replaceChildren(new Option('Все описи', ''));
+  batches.forEach(batch => {
+    const label = [batch.department, batch.title, formatDate(batch.startedAt), `№${batch.id}`].filter(Boolean).join(' · ');
+    select.add(new Option(label, batch.id));
+  });
+  if (batches.some(batch => String(batch.id) === previous)) select.value = previous;
+}
+
 // Читает выбранный файл и возвращает только Base64-часть для API.
 function readImageAsBase64(file) {
   return new Promise((resolve, reject) => {

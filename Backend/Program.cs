@@ -2,6 +2,7 @@ using Backend.Data;
 using Backend.Endpoints;
 using Backend.Services;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using System;
@@ -21,7 +22,6 @@ if (string.IsNullOrWhiteSpace(connectionString))
 builder.Services.AddSingleton(NpgsqlDataSource.Create(connectionString));
 
 // 3. Регистрация репозиториев и сервисов (Scoped)
-builder.Services.AddScoped<UserRepository>();
 builder.Services.AddScoped<QrRepository>();
 builder.Services.AddScoped<SessionRepository>();
 builder.Services.AddScoped<QrDeletionRepository>();
@@ -29,6 +29,7 @@ builder.Services.AddScoped<BoxRepository>();
 builder.Services.AddScoped<InventoryRunRepository>();
 builder.Services.AddScoped<InventorySyncService>();
 builder.Services.AddScoped<InventoryImportService>();
+builder.Services.AddScoped<DepartmentPasswords>();
 
 // 4. Swagger и CORS
 builder.Services.AddEndpointsApiExplorer();
@@ -44,14 +45,27 @@ builder.Services.AddCors(options =>
     options.AddPolicy("AllowAll", policy => policy.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader());
 });
 
-builder.WebHost.UseUrls("http://0.0.0.0:8000");
+builder.WebHost.UseUrls(builder.Configuration["urls"] ?? "http://0.0.0.0:8000");
 
 var app = builder.Build();
 
+var inventoryData = app.Services.GetRequiredService<NpgsqlDataSource>();
+await InventorySchema.ValidateAsync(inventoryData);
+await InventorySchema.EnsureDepartmentFieldsAsync(inventoryData);
+await DepartmentPasswords.InitializeAsync(inventoryData);
+
 app.UseCors("AllowAll");
 
-// 5. Статика из папки wwwroot (admin.html, main.js, style.css)
-app.UseStaticFiles();
+// HTML, стили и скрипты должны обновляться вместе после выпуска админки.
+app.UseStaticFiles(new StaticFileOptions
+{
+    OnPrepareResponse = context =>
+    {
+        string extension = Path.GetExtension(context.File.Name);
+        if (extension is ".html" or ".css" or ".js")
+            context.Context.Response.Headers.CacheControl = "no-cache";
+    }
+});
 
 // 6. Swagger UI
 app.UseSwagger();
@@ -76,7 +90,6 @@ app.UseSwaggerUI(options =>
 // 7. Регистрация всех групп эндпоинтов
 app.MapSystemEndpoints();
 app.MapPublicEndpoints();
-app.MapUserAdminEndpoints();
 app.MapQrAdminEndpoints();
 app.MapSessionAdminEndpoints();
 app.MapInventoryEndpoints();

@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using Backend.Contracts;   // QrDto
 using Backend.Helpers;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace Backend.Data;
 
@@ -21,13 +22,18 @@ public class QrRepository
     /// <summary>
     /// Все QR-коды для админки (GET /api/admin/qr), сортировка по object_name.
     /// </summary>
-    public async Task<List<object>> GetAllQrCodesAsync()
+    public async Task<List<object>> GetAllQrCodesAsync(long? batchId)
     {
         await using var conn = await _dataSource.OpenConnectionAsync();
         await using var cmd = new NpgsqlCommand(@"
-            SELECT id, code, object_name, is_active, created_at
-            FROM qr_codes
-            ORDER BY object_name", conn);
+            SELECT qr.id, qr.code, COALESCE(assigned.position_data->>'itemName', qr.object_name),
+                   qr.is_active, qr.created_at
+            FROM qr_codes qr
+            LEFT JOIN inventory_batch_materials assigned ON assigned.inventory_batch_id = @batchId
+                AND assigned.qr_code_id = qr.id
+            WHERE @batchId IS NULL OR assigned.qr_code_id IS NOT NULL
+            ORDER BY assigned.sort_order NULLS LAST, qr.object_name, qr.id", conn);
+        cmd.Parameters.Add("batchId", NpgsqlDbType.Bigint).Value = (object?)batchId ?? DBNull.Value;
 
         var items = new List<object>();
         await using var reader = await cmd.ExecuteReaderAsync();

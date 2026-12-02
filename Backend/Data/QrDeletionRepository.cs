@@ -46,7 +46,7 @@ public class QrDeletionRepository
         // Сначала находим коробку, чтобы удалить её историю и содержимое в одной транзакции.
         long? boxId;
         await using (var boxCmd = new NpgsqlCommand(
-            "SELECT id FROM boxes WHERE qr_code_id = @qrCodeId FOR UPDATE", conn, transaction))
+            "SELECT id FROM materials WHERE qr_code_id = @qrCodeId FOR UPDATE", conn, transaction))
         {
             boxCmd.Parameters.AddWithValue("qrCodeId", qrCodeId);
             var boxResult = await boxCmd.ExecuteScalarAsync();
@@ -60,7 +60,7 @@ public class QrDeletionRepository
         }
 
         // Отметки ссылаются на чек-лист с RESTRICT, поэтому их удаляем до истории.
-        var boxRunFilter = boxId.HasValue ? " OR run.box_id = @boxId" : string.Empty;
+        var boxRunFilter = boxId.HasValue ? " OR run.material_id = @boxId" : string.Empty;
         int deletedRunItems;
         await using (var deleteRunItemsCmd = new NpgsqlCommand($@"
             DELETE FROM inventory_run_items item
@@ -75,7 +75,7 @@ public class QrDeletionRepository
         }
 
         // Удаление истории каскадно удалит её медиа-вложения и остальные дочерние записи.
-        var boxDeleteFilter = boxId.HasValue ? " OR box_id = @boxId" : string.Empty;
+        var boxDeleteFilter = boxId.HasValue ? " OR material_id = @boxId" : string.Empty;
         int deletedRuns;
         await using (var deleteRunsCmd = new NpgsqlCommand(
             $"DELETE FROM inventory_runs WHERE qr_code_id = @qrCodeId{boxDeleteFilter}", conn, transaction))
@@ -93,14 +93,14 @@ public class QrDeletionRepository
         if (boxId.HasValue)
         {
             await using (var deleteChecklistCmd = new NpgsqlCommand(
-                "DELETE FROM box_items WHERE box_id = @boxId", conn, transaction))
+                "DELETE FROM material_items WHERE material_id = @boxId", conn, transaction))
             {
                 deleteChecklistCmd.Parameters.AddWithValue("boxId", boxId.Value);
                 deletedChecklistItems = await deleteChecklistCmd.ExecuteNonQueryAsync();
             }
 
             await using (var deletePhotosCmd = new NpgsqlCommand(
-                "DELETE FROM box_photos WHERE box_id = @boxId", conn, transaction))
+                "DELETE FROM material_photos WHERE material_id = @boxId", conn, transaction))
             {
                 deletePhotosCmd.Parameters.AddWithValue("boxId", boxId.Value);
                 deletedPhotos = await deletePhotosCmd.ExecuteNonQueryAsync();
@@ -114,7 +114,7 @@ public class QrDeletionRepository
             }
 
             await using var deleteBoxCmd = new NpgsqlCommand(
-                "DELETE FROM boxes WHERE id = @boxId", conn, transaction);
+                "DELETE FROM materials WHERE id = @boxId", conn, transaction);
             deleteBoxCmd.Parameters.AddWithValue("boxId", boxId.Value);
             await deleteBoxCmd.ExecuteNonQueryAsync();
         }

@@ -71,12 +71,14 @@ public class ResponsiveMainMenu : MonoBehaviour
         if (portrait)
         {
             Set("UserInfoText", .08f, .92f, infoTop - infoHeight, infoTop, safeMin, safeMax);
-            Set("SyncStatusText", .08f, .92f, infoTop - infoHeight * 2f, infoTop - infoHeight, safeMin, safeMax);
+            Set("BatchProgressText", .08f, .92f, .55f, .60f, safeMin, safeMax);
+            Set("SyncStatusText", .08f, .92f, .495f, .545f, safeMin, safeMax);
         }
         else
         {
             Set("UserInfoText", .06f, .47f, infoTop - infoHeight, infoTop, safeMin, safeMax);
             Set("SyncStatusText", .53f, .94f, infoTop - infoHeight, infoTop, safeMin, safeMax);
+            Set("BatchProgressText", .08f, .92f, .45f, .505f, safeMin, safeMax);
         }
 
         float buttonTop = portrait ? .49f : .44f;
@@ -117,9 +119,10 @@ public class ResponsiveMainMenu : MonoBehaviour
         Set("WifiButton", .08f, .49f, .025f, .085f, safeMin, safeMax);
         Set("UsbButton", .51f, .92f, .025f, .085f, safeMin, safeMax);
 
-        FitText(transform);
+        FitMenuText();
         SetTextWrapping("UserInfoText");
         SetTextWrapping("SyncStatusText");
+        SetTextWrapping("BatchProgressText");
         Transform logo = FindChildRecursive(transform, "Logo");
         if (logo != null && logo.TryGetComponent<Image>(out var image)) image.preserveAspect = true;
 
@@ -147,14 +150,23 @@ public class ResponsiveMainMenu : MonoBehaviour
         rect.offsetMax = Vector2.zero;
     }
 
-    private static void FitText(Transform root)
+    private void FitMenuText()
     {
-        // Ограничение размера защищает надписи от выхода за границы кнопок и блоков.
-        foreach (TMP_Text text in root.GetComponentsInChildren<TMP_Text>(true))
+        // Модальные панели используют собственную раскладку, заданную в сцене и prefab.
+        Transform instructions = transform.Find("InstructionsPanel");
+        Transform voiceHelp = transform.Find("VoiceHelpUI");
+        Transform summary = transform.Find("BatchSummaryPanel");
+        foreach (TMP_Text text in GetComponentsInChildren<TMP_Text>(true))
         {
+            if ((instructions != null && text.transform.IsChildOf(instructions)) ||
+                (voiceHelp != null && text.transform.IsChildOf(voiceHelp)) ||
+                (summary != null && text.transform.IsChildOf(summary)))
+                continue;
+
+            float maxSize = text.enableAutoSizing ? text.fontSizeMax : text.fontSize;
             text.enableAutoSizing = true;
             text.fontSizeMin = 18;
-            text.fontSizeMax = Mathf.Min(text.fontSize, 42);
+            text.fontSizeMax = Mathf.Clamp(maxSize, 18, 42);
             text.overflowMode = TextOverflowModes.Ellipsis;
             text.textWrappingMode = TextWrappingModes.NoWrap;
         }

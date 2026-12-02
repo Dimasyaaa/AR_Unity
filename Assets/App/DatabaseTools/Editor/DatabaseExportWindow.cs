@@ -33,7 +33,7 @@ public class DatabaseExportWindow : EditorWindow
         EditorGUILayout.LabelField("Экспорт PostgreSQL → SQLite", EditorStyles.boldLabel);
         EditorGUILayout.HelpBox(
             "Пароль вводится только в этом окне и не сохраняется в проекте. " +
-            "Экспорт включает справочники коробок, общую активную опись, прежние назначения и GLB-модели.",
+            "Экспорт включает справочник МТР, активную опись отдела, фотографии и GLB-модели.",
             MessageType.Info);
 
         host = EditorGUILayout.TextField("Сервер", host);
@@ -117,7 +117,6 @@ public class DatabaseExportWindow : EditorWindow
                     sqlite.CreateTable<LocalInventoryBatch>();
                     sqlite.CreateTable<LocalBoxModel>();
 
-                    ExportUsers(postgres, sqlite);
                     ExportQrCodes(postgres, sqlite);
                     ExportBoxes(postgres, sqlite);
                     ExportBoxPhotos(postgres, sqlite);
@@ -127,8 +126,6 @@ public class DatabaseExportWindow : EditorWindow
 
                     ValidateExportRelations(sqlite);
 
-                    statistics.users = sqlite.Table<LocalUser>().Count();
-                    statistics.activeUsers = sqlite.Table<LocalUser>().ToList().Count(user => user.is_active);
                     statistics.qrCodes = sqlite.Table<LocalQrCode>().Count();
                     statistics.activeQrCodes = sqlite.Table<LocalQrCode>().ToList().Count(qr => qr.is_active);
                     statistics.boxes = sqlite.Table<LocalCabinetProfile>().Count();
@@ -174,48 +171,51 @@ public class DatabaseExportWindow : EditorWindow
 
     private static ExportStatistics ReadStatistics(NpgsqlConnection postgres)
     {
-        string boxesRelation = ResolveRelation(postgres, "boxes", "cabinet_profiles");
-        string itemsRelation = ResolveRelation(postgres, "box_items", "cabinet_checklist_items");
-        string photosRelation = ResolveRelation(postgres, "box_photos", "cabinet_photos");
+        string boxesRelation = ResolveRelation(postgres, "materials", "boxes", "cabinet_profiles");
+        string itemsRelation = ResolveRelation(postgres, "material_items", "box_items", "cabinet_checklist_items");
+        string photosRelation = ResolveRelation(postgres, "material_photos", "box_photos", "cabinet_photos");
+        bool hasDepartments = TableExists(postgres, "departments");
         var result = new ExportStatistics
         {
-            users = Count(postgres, "SELECT COUNT(*) FROM users"),
-            activeUsers = Count(postgres, "SELECT COUNT(*) FROM users WHERE is_active = TRUE"),
+            departments = hasDepartments ? Count(postgres, "SELECT COUNT(*) FROM departments") : 0,
             qrCodes = Count(postgres, "SELECT COUNT(*) FROM qr_codes"),
             activeQrCodes = Count(postgres, "SELECT COUNT(*) FROM qr_codes WHERE is_active = TRUE"),
             boxes = Count(postgres, $"SELECT COUNT(*) FROM {boxesRelation}"),
             positions = Count(postgres, $"SELECT COUNT(*) FROM {itemsRelation} WHERE is_active = TRUE"),
             photos = Count(postgres, $"SELECT COUNT(*) FROM {photosRelation}"),
-            models = GetModelCount(postgres),
-            usesLegacyBoxSchema = !ColumnExists(postgres, "boxes", "model_data")
+            models = GetModelCount(postgres, boxesRelation),
+            usesLegacyBoxSchema = boxesRelation != "materials"
         };
 
-        if (TableExists(postgres, "inventory_batches") && TableExists(postgres, "inventory_batch_boxes"))
+        if (ColumnExists(postgres, "inventory_batches", "department_code"))
         {
             result.activeAssignments = Count(postgres, @"
                 SELECT COUNT(*) FROM inventory_batches
-                WHERE status IN ('assigned', 'in_progress')");
+                WHERE status IN ('assigned', 'in_progress') AND department_code IS NOT NULL");
+        }
 
+        if (hasDepartments && TableExists(postgres, "inventory_batch_materials"))
+        {
             using var command = new NpgsqlCommand(@"
-                SELECT employee.full_name,
+                SELECT department.name,
                        COUNT(DISTINCT batch.id)::BIGINT,
                        COUNT(DISTINCT batch.id) FILTER (
                            WHERE batch.status IN ('assigned', 'in_progress'))::BIGINT,
                        COUNT(DISTINCT run.id)::BIGINT,
                        COUNT(DISTINCT assigned.qr_code_id) FILTER (
                            WHERE batch.status IN ('assigned', 'in_progress'))::BIGINT
-                FROM users employee
+                FROM departments department
                 LEFT JOIN inventory_batches batch
-                    ON batch.user_id = employee.id
-                LEFT JOIN inventory_batch_boxes assigned ON assigned.inventory_batch_id = batch.id
+                    ON batch.department_code = department.code
+                LEFT JOIN inventory_batch_materials assigned ON assigned.inventory_batch_id = batch.id
                 LEFT JOIN inventory_runs run ON run.batch_id = batch.id
-                GROUP BY employee.id, employee.full_name
-                ORDER BY employee.full_name", postgres);
+                GROUP BY department.code, department.name
+                ORDER BY department.code DESC", postgres);
             using var reader = command.ExecuteReader();
             while (reader.Read())
                 result.assignmentLines.Add(
                     $"{reader.GetString(0)} — назначений: {reader.GetInt64(1)}, активных: {reader.GetInt64(2)}, " +
-                    $"завершено проверок коробок: {reader.GetInt64(3)}, коробок в активных: {reader.GetInt64(4)}");
+                    $"завершено проверок: {reader.GetInt64(3)}, позиций в активных описях: {reader.GetInt64(4)}");
         }
 
         return result;
@@ -242,19 +242,18 @@ public class DatabaseExportWindow : EditorWindow
     }
 
     /// <summary>Выбирает новое имя таблицы или его имя из прежней схемы.</summary>
-    private static string ResolveRelation(NpgsqlConnection postgres, string currentName, string legacyName)
+    private static string ResolveRelation(NpgsqlConnection postgres, params string[] names)
     {
-        if (TableExists(postgres, currentName)) return currentName;
-        if (TableExists(postgres, legacyName)) return legacyName;
-        throw new InvalidOperationException(
-            $"В PostgreSQL не найдена таблица или представление {currentName} / {legacyName}.");
+        foreach (string name in names)
+            if (TableExists(postgres, name)) return name;
+        throw new InvalidOperationException($"В PostgreSQL не найдены таблицы: {string.Join(", ", names)}.");
     }
 
     /// <summary>Считает GLB-модели как в новой схеме, так и в прежней таблице моделей.</summary>
-    private static long GetModelCount(NpgsqlConnection postgres)
+    private static long GetModelCount(NpgsqlConnection postgres, string materialTable)
     {
-        if (ColumnExists(postgres, "boxes", "model_data"))
-            return Count(postgres, "SELECT COUNT(*) FROM boxes WHERE model_data IS NOT NULL");
+        if (ColumnExists(postgres, materialTable, "model_data"))
+            return Count(postgres, $"SELECT COUNT(*) FROM {materialTable} WHERE model_data IS NOT NULL");
 
         return TableExists(postgres, "box_models")
             ? Count(postgres, "SELECT COUNT(*) FROM box_models WHERE model_data IS NOT NULL")
@@ -265,23 +264,6 @@ public class DatabaseExportWindow : EditorWindow
     {
         using var command = new NpgsqlCommand(query, postgres);
         return Convert.ToInt64(command.ExecuteScalar());
-    }
-
-    private static void ExportUsers(NpgsqlConnection postgres, SQLiteConnection sqlite)
-    {
-        using var command = new NpgsqlCommand(
-                   "SELECT id, full_name, department, password_hash, is_active FROM users",
-                   postgres);
-        using (var reader = command.ExecuteReader())
-        {
-            while (reader.Read())
-            {
-                sqlite.Execute(
-                    "INSERT INTO users (id, full_name, department, password_hash, is_active) VALUES (?, ?, ?, ?, ?)",
-                    Convert.ToInt64(reader.GetValue(0)), reader.GetString(1), reader.GetString(2),
-                    reader.GetString(3), reader.GetBoolean(4));
-            }
-        }
     }
 
     private static void ExportQrCodes(NpgsqlConnection postgres, SQLiteConnection sqlite)
@@ -301,7 +283,7 @@ public class DatabaseExportWindow : EditorWindow
     {
         // На устройстве сохраняем старые имена таблиц SQLite, чтобы не ломать
         // уже установленный локальный кэш и очередь несинхронизированных действий.
-        string source = ResolveRelation(postgres, "boxes", "cabinet_profiles");
+        string source = ResolveRelation(postgres, "materials", "boxes", "cabinet_profiles");
         using var command = new NpgsqlCommand($@"
             SELECT id, qr_code_id, title, is_active
             FROM {source} ORDER BY id", postgres);
@@ -320,8 +302,8 @@ public class DatabaseExportWindow : EditorWindow
     private static void ExportBoxPhotos(NpgsqlConnection postgres, SQLiteConnection sqlite)
     {
         // Каждое фото из PostgreSQL переносится в совместимую локальную таблицу изображений.
-        string source = ResolveRelation(postgres, "box_photos", "cabinet_photos");
-        string boxIdColumn = ColumnExists(postgres, source, "box_id") ? "box_id" : "cabinet_id";
+        string source = ResolveRelation(postgres, "material_photos", "box_photos", "cabinet_photos");
+        string boxIdColumn = ResolveMaterialIdColumn(postgres, source);
         using var command = new NpgsqlCommand($@"
             SELECT photo.id, photo.{boxIdColumn}, photo.page_number, photo.image_data, photo.content_type, photo.caption
             FROM {source} photo
@@ -340,8 +322,8 @@ public class DatabaseExportWindow : EditorWindow
 
     private static void ExportBoxItems(NpgsqlConnection postgres, SQLiteConnection sqlite)
     {
-        string source = ResolveRelation(postgres, "box_items", "cabinet_checklist_items");
-        string boxIdColumn = ColumnExists(postgres, source, "box_id") ? "box_id" : "cabinet_id";
+        string source = ResolveRelation(postgres, "material_items", "box_items", "cabinet_checklist_items");
+        string boxIdColumn = ResolveMaterialIdColumn(postgres, source);
         string nameColumn = ColumnExists(postgres, source, "name") ? "name" : "item_name";
         string descriptionColumn = ColumnExists(postgres, source, "description") ? "description" : "NULL::TEXT";
         string quantityColumn = ColumnExists(postgres, source, "expected_quantity") ? "expected_quantity" : "1";
@@ -366,10 +348,12 @@ public class DatabaseExportWindow : EditorWindow
 
     private static void ExportBoxModels(NpgsqlConnection postgres, SQLiteConnection sqlite)
     {
-        bool modelStoredOnBox = ColumnExists(postgres, "boxes", "model_data");
-        string query = modelStoredOnBox
-            ? @"SELECT id, id, model_file_name, model_content_type, model_data
-                FROM boxes WHERE model_data IS NOT NULL ORDER BY id"
+        string source = ResolveRelation(postgres, "materials", "boxes", "cabinet_profiles");
+        bool modelStoredOnMaterial = ColumnExists(postgres, source, "model_data");
+        if (!modelStoredOnMaterial && !TableExists(postgres, "box_models")) return;
+        string query = modelStoredOnMaterial
+            ? $@"SELECT id, id, model_file_name, model_content_type, model_data
+                FROM {source} WHERE model_data IS NOT NULL ORDER BY id"
             : @"SELECT id, cabinet_id, file_name, content_type, model_data
                 FROM box_models WHERE model_data IS NOT NULL ORDER BY id";
         using var command = new NpgsqlCommand(query, postgres);
@@ -384,32 +368,47 @@ public class DatabaseExportWindow : EditorWindow
         }
     }
 
+    private static string ResolveMaterialIdColumn(NpgsqlConnection postgres, string tableName)
+    {
+        if (ColumnExists(postgres, tableName, "material_id")) return "material_id";
+        return ColumnExists(postgres, tableName, "box_id") ? "box_id" : "cabinet_id";
+    }
+
     private static void ExportActiveAssignments(NpgsqlConnection postgres, SQLiteConnection sqlite)
     {
-        if (!TableExists(postgres, "inventory_batches") || !TableExists(postgres, "inventory_batch_boxes"))
+        if (!ColumnExists(postgres, "inventory_batches", "department_code"))
             return;
 
-        // Экспортируем активные проверки, включая общую опись без назначенного сотрудника.
-        using var command = new NpgsqlCommand(@"
-            SELECT batch.client_batch_id, batch.user_id, COUNT(assigned.qr_code_id)::INTEGER,
-                   batch.started_at, STRING_AGG(qr.code, '|' ORDER BY qr.code)
+        string assignmentTable = ResolveRelation(postgres, "inventory_batch_materials", "inventory_batch_boxes");
+        string titleColumn = ColumnExists(postgres, "inventory_batches", "inventory_title")
+            ? "batch.inventory_title" : "NULL::TEXT";
+        using var command = new NpgsqlCommand($@"
+            SELECT batch.client_batch_id, COUNT(assigned.qr_code_id)::INTEGER,
+                   batch.started_at, STRING_AGG(qr.code, '|' ORDER BY assigned.sort_order, qr.code),
+                   batch.department_code, {titleColumn},
+                   (SELECT STRING_AGG(DISTINCT completed.code, '|')
+                    FROM inventory_runs run
+                    JOIN qr_codes completed ON completed.id = run.qr_code_id
+                    WHERE run.batch_id = batch.id)
             FROM inventory_batches batch
-            JOIN inventory_batch_boxes assigned ON assigned.inventory_batch_id = batch.id
+            JOIN {assignmentTable} assigned ON assigned.inventory_batch_id = batch.id
             JOIN qr_codes qr ON qr.id = assigned.qr_code_id
-            WHERE batch.status IN ('assigned', 'in_progress')
-            GROUP BY batch.id, batch.client_batch_id, batch.user_id, batch.started_at
+            WHERE batch.status IN ('assigned', 'in_progress') AND batch.department_code IS NOT NULL
+            GROUP BY batch.id
             ORDER BY batch.started_at", postgres);
         using var reader = command.ExecuteReader();
         while (reader.Read())
         {
-            // Ноль — локальный признак описи общего терминала без привязки к сотруднику.
-            long localUserId = reader.IsDBNull(1) ? 0L : reader.GetInt64(1);
             sqlite.Execute(@"
                 INSERT INTO local_inventory_batches
-                    (client_batch_id, user_id, expected_box_count, assigned_qr_codes, started_at, status)
-                VALUES (?, ?, ?, ?, ?, 'in_progress')",
-                reader.GetGuid(0).ToString("D"), localUserId, reader.GetInt32(2),
-                reader.GetString(4), reader.GetDateTime(3).ToUniversalTime().ToString("o"));
+                    (client_batch_id, user_id, expected_box_count, assigned_qr_codes, started_at, status,
+                     department_code, title, server_completed_qr_codes)
+                VALUES (?, 0, ?, ?, ?, 'in_progress', ?, ?, ?)",
+                reader.GetGuid(0).ToString("D"), reader.GetInt32(1),
+                reader.GetString(3), reader.GetDateTime(2).ToUniversalTime().ToString("o"),
+                reader.GetString(4),
+                reader.IsDBNull(5) ? null : reader.GetString(5),
+                reader.IsDBNull(6) ? null : reader.GetString(6));
         }
     }
 
@@ -463,8 +462,7 @@ public class DatabaseExportWindow : EditorWindow
 
     private sealed class ExportStatistics
     {
-        public long users;
-        public long activeUsers;
+        public long departments;
         public long qrCodes;
         public long activeQrCodes;
         public long boxes;
@@ -478,9 +476,9 @@ public class DatabaseExportWindow : EditorWindow
         public string ToDisplayText()
         {
             var text = new StringBuilder();
-            text.AppendLine($"Пользователи: {users} (активных: {activeUsers})");
+            text.AppendLine($"Отделы: {departments}");
             text.AppendLine($"QR-коды: {qrCodes} (активных: {activeQrCodes})");
-            text.AppendLine($"Коробки: {boxes}");
+            text.AppendLine($"Карточки МТР: {boxes}");
             text.AppendLine($"Позиции перечня: {positions}");
             text.AppendLine($"Изображения содержимого: {photos}");
             text.AppendLine($"GLB-модели: {models}");
@@ -489,18 +487,16 @@ public class DatabaseExportWindow : EditorWindow
             {
                 text.AppendLine();
                 text.AppendLine(
-                    "Схема PostgreSQL ещё старая: экспорт читает данные из прежних таблиц. " +
-                    "Для перехода на 11 таблиц сначала сделайте pg_dump, затем выполните " +
-                    "Backend/Database/update_database_to_boxes.sql.");
+                    "Экспорт читает прежние имена таблиц. Для запуска сервера используйте базу с актуальной схемой МТР.");
             }
             if (assignmentLines.Count > 0)
             {
-                text.AppendLine("По сотрудникам:");
+                text.AppendLine("По отделам:");
                 foreach (string assignment in assignmentLines) text.AppendLine("  · " + assignment);
             }
             else
             {
-                text.Append("По сотрудникам: активных назначений нет.");
+                text.Append("Сводка по отделам пока недоступна.");
             }
             return text.ToString().TrimEnd();
         }

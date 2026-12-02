@@ -1,13 +1,5 @@
 namespace Backend.Contracts;
 
-public class UserDto
-{
-    public string fullName { get; set; } = string.Empty;
-    public string department { get; set; } = string.Empty;
-    public string password { get; set; } = string.Empty;
-    public bool isActive { get; set; } = true;
-}
-
 public class QrDto
 {
     public string code { get; set; } = string.Empty;
@@ -76,16 +68,10 @@ public class AdminChecklistItemDto
     public string? unit { get; set; }
 }
 
-/// <summary>Пользователь и выбранные QR-коды для назначенной проверки.</summary>
-public sealed class InventoryAssignmentCreateDto
-{
-    public long userId { get; set; }
-    public List<long> qrCodeIds { get; set; } = new();
-}
-
 /// <summary>Назначенная пользователю коробка, возвращаемая мобильному приложению.</summary>
 public sealed class AssignedBoxDto
 {
+    public bool completed { get; set; }
     public long qrCodeId { get; set; }
     public string qrCode { get; set; } = string.Empty;
     public string title { get; set; } = string.Empty;
@@ -94,6 +80,7 @@ public sealed class AssignedBoxDto
 /// <summary>Назначение выбранных администратором коробок.</summary>
 public sealed class InventoryAssignmentDto
 {
+    public string? title { get; set; }
     public bool success { get; set; } = true;
     public string clientBatchId { get; set; } = string.Empty;
     public int expectedBoxCount { get; set; }
@@ -104,6 +91,7 @@ public sealed class InventoryAssignmentDto
 /// <summary>Сводка общей инвентаризации, уже завершённой сотрудником.</summary>
 public sealed class InventoryBatchHistoryDto
 {
+    public string? title { get; set; }
     public string clientBatchId { get; set; } = string.Empty;
     public int expectedBoxCount { get; set; }
     public int completedBoxCount { get; set; }
@@ -119,6 +107,8 @@ public sealed class InventoryAssignmentOverviewDto
     public List<InventoryBatchHistoryDto> history { get; set; } = new();
 }
 
+public sealed record InventoryDepartmentDto(string departmentCode);
+
 public class InventoryRunSyncPayload
 {
     public List<InventoryRunSyncItem> items { get; set; } = new();
@@ -126,6 +116,7 @@ public class InventoryRunSyncPayload
 
 public class InventoryRunSyncItem
 {
+    public string? departmentCode { get; set; }
     public Guid clientRunId { get; set; }
     public Guid? clientBatchId { get; set; }
     public int? expectedBoxCount { get; set; }

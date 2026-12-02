@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using TMPro;
@@ -11,6 +12,7 @@ public sealed class VoiceHelpController : MonoBehaviour
 {
     /// <summary>Текущая панель голосовой помощи; маршрутизатор использует её для подсказок.</summary>
     public static VoiceHelpController Instance { get; private set; }
+    public static event Action VisibilityChanged;
 
     [Header("Элементы панели подсказок")]
     [SerializeField] private GameObject panelRoot;
@@ -65,15 +67,20 @@ public sealed class VoiceHelpController : MonoBehaviour
             return;
         }
 
+        HideFeedback();
         RefreshCommands();
         panelRoot.SetActive(true);
+        VisibilityChanged?.Invoke();
+        ScrollToTop();
     }
 
     /// <summary>Скрывает панель подсказок.</summary>
     public void Close()
     {
-        if (panelRoot != null)
-            panelRoot.SetActive(false);
+        if (panelRoot == null || !panelRoot.activeSelf)
+            return;
+        panelRoot.SetActive(false);
+        VisibilityChanged?.Invoke();
     }
 
     /// <summary>Закрывает подсказки, если они открыты; вызывается, например, перед съёмкой отчёта.</summary>
@@ -92,6 +99,22 @@ public sealed class VoiceHelpController : MonoBehaviour
         commandsText.text = BuildCommandsText();
     }
 
+    public void Scroll(bool up)
+    {
+        ScrollRect scroll = commandsText != null ? commandsText.GetComponentInParent<ScrollRect>() : null;
+        if (scroll != null)
+            scroll.verticalNormalizedPosition = Mathf.Clamp01(scroll.verticalNormalizedPosition + (up ? .45f : -.45f));
+    }
+
+    private void ScrollToTop()
+    {
+        ScrollRect scroll = commandsText != null ? commandsText.GetComponentInParent<ScrollRect>() : null;
+        if (scroll == null) return;
+        Canvas.ForceUpdateCanvases();
+        scroll.StopMovement();
+        scroll.verticalNormalizedPosition = 1f;
+    }
+
     /// <summary>Показывает короткое сообщение о результате голосовой команды.</summary>
     public void ShowFeedback(string message)
     {
@@ -105,6 +128,15 @@ public sealed class VoiceHelpController : MonoBehaviour
         statusRoutine = StartCoroutine(HideStatusAfterDelay());
     }
 
+    internal void HideFeedback()
+    {
+        if (statusRoutine != null)
+            StopCoroutine(statusRoutine);
+        statusRoutine = null;
+        if (statusToast != null)
+            statusToast.SetActive(false);
+    }
+
     /// <summary>Скрывает сообщение после небольшой паузы.</summary>
     private System.Collections.IEnumerator HideStatusAfterDelay()
     {
@@ -114,124 +146,62 @@ public sealed class VoiceHelpController : MonoBehaviour
         statusRoutine = null;
     }
 
-    /// <summary>Формирует подсказки по сцене, активным карточкам, кнопкам, полям и спискам.</summary>
+    /// <summary>Показывает команды того окна, которое было открыто перед вызовом помощи.</summary>
     private string BuildCommandsText()
     {
-        var lines = new List<string>();
-        string scene = SceneManager.GetActiveScene().name;
-
-        if (scene == "LoginScene")
+        var sections = new List<string>();
+        var menu = FindAnyObjectByType<MainMenuManager>();
+        var report = InventoryReportCapture.Active;
+        if (report != null)
         {
-            lines.Add("АВТОРИЗАЦИЯ");
-            lines.Add("Авторизация: «ФИО», затем «введи [имя]»; «пароль», затем «введи пароль [текст]».");
-            lines.Add("Отдел: скажите «отдел», затем «вверх» / «вниз» и «выбрать»; или сразу «отдел [название]». Для входа скажите «войти».");
+            if (report.IsCameraOpen)
+                sections.Add("<b>Фотофиксация</b>\n«Сделай фото» или «закрой камеру».");
+            else
+                sections.Add("<b>Отчёт</b>\n«Ещё фото», «пересними», «надиктуй заметку», «примечание [текст]», «очисти заметку», «отправь отчёт», «закрой отчёт».");
         }
-        else if (scene == "StartScene")
-        {
-            lines.Add("ГЛАВНОЕ МЕНЮ");
-            lines.Add("Главное меню: «начать инвентаризацию» открывает назначение и сканирование коробок; также доступны «инструкция», «синхронизировать», «Wi-Fi», «USB» и «выход».");
-        }
-        else if (scene == "InventorySelectionScene")
-        {
-            lines.Add("НАЗНАЧЕНИЕ ИНВЕНТАРИЗАЦИИ");
-            lines.Add("Скажите «начать инвентаризацию», чтобы открыть сканер назначенной коробки, или «вернуться в меню».");
-            lines.Add("Списки прокручиваются командами «прокрути список вверх/вниз». Для истории скажите «прокрути историю вверх/вниз».");
-        }
+        else if (ARCardModeSelector.ActiveDialog != null)
+            sections.Add("<b>Режим карточки</b>\n«Поверх экрана», «в пространстве» или «отмена».");
+        else if (menu != null && menu.IsInstructionsOpen)
+            sections.Add("<b>Инструкция</b>\nСкажите «закрой инструкцию», чтобы вернуться в главное меню.");
+        else if (menu != null && menu.IsSummaryOpen)
+            sections.Add("<b>Сводка</b>\n«Прокрути вверх», «прокрути вниз», «закрой сводку».");
         else
         {
-            lines.Add("AR-СЦЕНА");
-            lines.Add("Съёмка: «камера», затем «сделай фото».");
-            lines.Add("AR-сцена: «сканировать QR», «главное меню», «меню объектов», «отмена», «удалить объекты».");
-            lines.Add("Карточки: «калькулятор», «содержимое коробки», «3D-модели», «инвентаризация». Чтобы убрать одну, скажите «закрой карточку» или назовите её тип.");
-            lines.Add("Размер: «увеличь карточку», «уменьши карточку», «сбрось размер»; можно назвать карточку, например «увеличь калькулятор».");
-        }
-
-        if (InventoryChecklistController.Active != null)
-        {
-            InventoryChecklistController inventory = InventoryChecklistController.Active;
-            lines.Add("Инвентаризация: «есть [предмет]», «нет [предмет]», «завершить проверку». В отчёте: «сделай фото», «надиктуй заметку», «отправь отчёт».");
-            if (inventory.VoiceItemNames.Count > 0)
+            switch (SceneManager.GetActiveScene().name)
             {
-                string numberedItems = string.Join("; ", inventory.VoiceItemNames.Select((name, index) => $"{index + 1}. {name}"));
-                lines.Add("Пункты чек-листа: " + numberedItems + ". Скажите, например, «есть веник» или «нет ведро».");
-            }
-        }
-        if (FindObjectsByType<CalculatorController>(FindObjectsInactive.Include).Any(card => card.gameObject.activeInHierarchy))
-            lines.Add("Калькулятор: цифры, «плюс», «минус», «умножить», «разделить», «равно», «очистить калькулятор».");
-        if (FindObjectsByType<ImageCardController>(FindObjectsInactive.Include).Any(card => card.gameObject.activeInHierarchy))
-            lines.Add("Фото/лист: «нажми лист 1», «нажми лист 2», «закрыть карточку».");
-        var buttons = FindObjectsByType<Button>(FindObjectsInactive.Include)
-            .Where(button => button != null && button.gameObject.activeInHierarchy && button.IsInteractable())
-            .Where(button => button.GetComponent<VoiceHelpController>() == null && button.GetComponentInParent<VoiceHelpController>() == null)
-            .Select(GetButtonLabel)
-            .Where(label => !string.IsNullOrWhiteSpace(label))
-            .Distinct()
-            .ToArray();
-        var fields = FindObjectsByType<TMP_InputField>(FindObjectsInactive.Include)
-            .Where(field => field != null && field.gameObject.activeInHierarchy && field.interactable)
-            .Select(GetInputLabel)
-            .Where(label => !string.IsNullOrWhiteSpace(label))
-            .Distinct()
-            .ToArray();
-        var dropdowns = FindObjectsByType<TMP_Dropdown>(FindObjectsInactive.Include)
-            .Where(dropdown => dropdown != null && dropdown.gameObject.activeInHierarchy && dropdown.IsInteractable())
-            .ToArray();
-
-        if (buttons.Length > 0)
-        {
-            lines.Add("КНОПКИ НА ЭКРАНЕ");
-            lines.Add(string.Join(" · ", buttons) + ". Скажите название кнопки или «нажми [название]».");
-        }
-        if (fields.Length > 0)
-        {
-            lines.Add("ПОЛЯ НА ЭКРАНЕ");
-            lines.Add(string.Join(" · ", fields) + ". Скажите «поле [название]», затем «введи [текст]».");
-        }
-        if (dropdowns.Length > 0)
-        {
-            lines.Add("СПИСКИ НА ЭКРАНЕ");
-            foreach (TMP_Dropdown dropdown in dropdowns)
-            {
-                string options = string.Join(" · ", dropdown.options.Select(option => option.text));
-                lines.Add($"{GetDropdownLabel(dropdown)}: {options}. Скажите «выбери [вариант]».");
+                case "LoginScene":
+                    sections.Add("<b>Вход в отдел</b>\n«Выбери склад» или «выбери офис». Затем «введи пароль [цифры]» и «войти». Если нужно исправить ввод, скажите «очисти пароль».");
+                    break;
+                case "StartScene":
+                    sections.Add("<b>Главное меню</b>\n«Начать инвентаризацию» открывает описи отдела. Также доступны «инструкция», «синхронизировать», «покажи сводку» и «сменить отдел».");
+                    break;
+                case "InventorySelectionScene":
+                    sections.Add("<b>Описи отдела</b>\n«Начать проверку» открывает сканер. «Прокрути опись вниз», «прокрути историю вверх» и «вернуться в меню».");
+                    break;
+                case "SampleScene":
+                    AddArCommands(sections);
+                    break;
             }
         }
 
-        lines.Add("Общие команды: «нажми [название кнопки]»; «прокрути вверх/вниз»; «помощь» открывает, а «закрой подсказки» закрывает это окно.");
-        lines.Add("Для ввода: «поле [название]», затем «введи [текст]»; «очисти поле» стирает содержимое.");
-
-        // Не добавляем пустые строки: на телефоне они занимают место, нужное подсказкам.
-        return string.Join("\n", lines);
+        sections.Add("«Прокрути вниз» / «прокрути вверх» листает эту справку. Скажите «закрой подсказки», чтобы вернуться к работе.");
+        return string.Join("\n\n", sections);
     }
 
-    /// <summary>Возвращает подпись кнопки из TMP, обычного текста или имени объекта.</summary>
-    private static string GetButtonLabel(Button button)
+    private static void AddArCommands(List<string> sections)
     {
-        TMP_Text text = button.GetComponentInChildren<TMP_Text>(true);
-        if (text != null && !string.IsNullOrWhiteSpace(text.text))
-            return text.text.Trim();
-
-        Text legacy = button.GetComponentInChildren<Text>(true);
-        return legacy != null && !string.IsNullOrWhiteSpace(legacy.text)
-            ? legacy.text.Trim()
-            : button.gameObject.name;
-    }
-
-    /// <summary>Находит понятную подпись поля по его подсказке или имени объекта.</summary>
-    private static string GetInputLabel(TMP_InputField field)
-    {
-        TMP_Text placeholder = field.placeholder as TMP_Text;
-        if (placeholder != null && !string.IsNullOrWhiteSpace(placeholder.text))
-            return placeholder.text.Trim();
-        return field.gameObject.name;
-    }
-
-    /// <summary>Возвращает текущую подпись выпадающего списка.</summary>
-    private static string GetDropdownLabel(TMP_Dropdown dropdown)
-    {
-        TMP_Text caption = dropdown.captionText;
-        return caption != null && !string.IsNullOrWhiteSpace(caption.text)
-            ? caption.text.Trim()
-            : dropdown.gameObject.name;
+        sections.Add("<b>AR-сцена</b>\n«Начать», «сканировать QR», «главное меню», «меню объектов», «настройки», «камера», «закрой все карточки».");
+        sections.Add("<b>Карточки</b>\n«Чек-лист», «калькулятор», «фото МТР», «3D-модель». Выберите «поверх экрана» или «в пространстве», где доступен выбор. Для размещения наведите центр экрана на поверхность и скажите «размести здесь». Можно сказать «увеличь калькулятор», «уменьши калькулятор», «сбрось размер», «закрепи калькулятор», «открепи калькулятор» или «закрой калькулятор».");
+        if (InventoryChecklistController.Active is { } inventory && inventory != null)
+        {
+            sections.Add("<b>Проверка МТР</b>\n«Позиция два» выбирает строку. Скажите «есть», «нет» или «количество пять». Если строка одна, её можно сразу отметить. После проверки скажите «завершить проверку».");
+            var items = inventory.VoiceItemNames;
+            if (items.Count > 1)
+                sections.Add(string.Join("\n", items.Select((name, index) => $"{index + 1}. {name}")));
+        }
+        if (FindAnyObjectByType<CalculatorController>() != null)
+            sections.Add("<b>Калькулятор</b>\n«Пять плюс четыре», «равно» или «очистить калькулятор».");
+        if (FindAnyObjectByType<ImageCardController>() != null)
+            sections.Add("<b>Фото МТР</b>\n«Следующее фото», «предыдущее фото» или «изображение три».");
     }
 }

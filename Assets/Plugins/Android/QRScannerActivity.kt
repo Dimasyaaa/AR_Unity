@@ -96,7 +96,7 @@ class QRScannerActivity : AppCompatActivity() {
         ).apply { setMargins(dp(20), dp(22), dp(20), 0) }
         root.addView(backButton, backParams)
 
-        // Заголовок, подзаголовок и подсказка помогают навести камеру на код коробки.
+        // Заголовок, подзаголовок и подсказка помогают навести камеру на QR-код позиции МТР.
         val title = TextView(this).apply {
             text = "Сканирование QR-кода"
             textSize = 23f
@@ -113,7 +113,7 @@ class QRScannerActivity : AppCompatActivity() {
         root.addView(title, titleParams)
 
         val subtitle = TextView(this).apply {
-            text = "Наведите рамку на QR-код коробки"
+            text = "Наведите рамку на QR-код позиции МТР"
             textSize = 16f
             setTextColor(0xFFEAF8FF.toInt())
             gravity = Gravity.CENTER

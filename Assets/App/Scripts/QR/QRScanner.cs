@@ -213,7 +213,7 @@ public class QRScanner : MonoBehaviour
 #endif
         }
 
-        LocalInventoryBatch batch = database.GetActiveInventoryBatch(SessionManager.UserId);
+        LocalInventoryBatch batch = database.GetActiveInventoryBatch(SessionManager.DepartmentCode);
         if (batch == null)
         {
 #if UNITY_EDITOR
@@ -276,7 +276,7 @@ public class QRScanner : MonoBehaviour
 
 #if UNITY_EDITOR
     /// <summary>Для нового прогона выбирает первую назначенную коробку, которую ещё не проверили.</summary>
-    public void SelectNextUncompletedEditorQr(long userId)
+    public void SelectNextUncompletedEditorQr(string departmentCode)
     {
         if (editorTestQrCodes == null || editorTestQrCodes.Length == 0)
             return;
@@ -285,7 +285,7 @@ public class QRScanner : MonoBehaviour
         if (database == null || !database.IsReady)
             return;
 
-        LocalInventoryBatch batch = database.GetActiveInventoryBatch(userId);
+        LocalInventoryBatch batch = database.GetActiveInventoryBatch(departmentCode);
         if (batch == null)
             return;
 

@@ -53,7 +53,7 @@ function renderInventoryBatches() {
     const assigned = batch.status === 'assigned';
     return `<tr>
       <td>${formatDateTime(batch.completedAt || batch.startedAt)}</td>
-      <td><strong>${escapeHtml(batch.title || 'Опись')}</strong></td>
+      <td><strong>${escapeHtml(batch.title || 'Опись')}</strong>${batch.department ? `<div class="hint">${escapeHtml(batch.department)}</div>` : ''}</td>
       <td>${completed} / ${expected}</td>
       <td><span class="badge ${done ? 'badge-success' : 'badge-warning'}">${done ? 'Завершена' : assigned ? 'Готова к работе в приложении' : 'В процессе'}</span></td>
       <td class="row-actions">

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
 using ArInventory.Local;
 using ArInventory.Network;
 using TMPro;
@@ -16,7 +17,7 @@ public sealed class InventoryChecklistController : MonoBehaviour
     public static InventoryChecklistController Active { get; private set; }
     public static bool Exists => Active != null;
 
-    public IReadOnlyList<string> VoiceItemNames => itemNames.Values.ToList();
+    public IReadOnlyList<string> VoiceItemNames => itemOrder.Select(id => itemNames[id]).ToList();
     public bool CanFinalize => !saving && !completed && statuses.Count > 0 &&
         statuses.Values.All(value => value == "present" || value == "partial" || value == "missing");
 
@@ -36,6 +37,8 @@ public sealed class InventoryChecklistController : MonoBehaviour
     private readonly Dictionary<long, int> expectedQuantities = new();
     private readonly Dictionary<long, int> actualQuantities = new();
     private readonly Dictionary<long, InventoryChecklistItemRow> itemRows = new();
+    private readonly List<long> itemOrder = new();
+    private long? voiceItem;
     private bool saving;
     private bool completed;
 
@@ -57,12 +60,12 @@ public sealed class InventoryChecklistController : MonoBehaviour
 
         if (!string.IsNullOrWhiteSpace(qrCode))
         {
-            SetMessage("Загружаем список предметов коробки…");
+            SetMessage("Загружаем данные позиции МТР…");
             InventoryApiClient.GetBox(this, qrCode, OnBoxReceived, OnApiLoadFailed);
         }
         else
         {
-            OnApiLoadFailed("Сначала отсканируйте QR-код коробки.");
+            OnApiLoadFailed("Сначала отсканируйте QR-код позиции МТР.");
         }
     }
 
@@ -110,9 +113,9 @@ public sealed class InventoryChecklistController : MonoBehaviour
         }
 
         if (items.Length == 0)
-            SetMessage("В админ-панели добавьте позиции в перечень этой коробки.");
+            SetMessage("Для этого QR-кода нет позиций в перечне.");
         else
-        SetMessage($"Коробка: {response.title} · позиций: {items.Length}");
+            SetMessage($"{response.title} · позиций: {items.Length}");
     }
 
     // Если сеть недоступна, пытаемся продолжить с локальной копией чек-листа.
@@ -139,7 +142,7 @@ public sealed class InventoryChecklistController : MonoBehaviour
             AddItem(item.id, item.item_name, expectedQuantities[item.id]);
         }
 
-        SetMessage("Офлайн-режим · данные коробки из локальной базы");
+        SetMessage("Офлайн-режим · данные позиции из локальной базы");
     }
 
     // Удаляем только созданные строки, оставляя шаблон и ScrollRect в префабе.
@@ -150,6 +153,8 @@ public sealed class InventoryChecklistController : MonoBehaviour
         expectedQuantities.Clear();
         actualQuantities.Clear();
         itemRows.Clear();
+        itemOrder.Clear();
+        voiceItem = null;
 
         if (content == null || itemRowTemplate == null)
             return;
@@ -172,54 +177,78 @@ public sealed class InventoryChecklistController : MonoBehaviour
         row.gameObject.SetActive(true);
         row.Configure(id, name, expectedQuantity, SetStatus, SetActualQuantity);
         itemRows[id] = row;
+        if (!itemOrder.Contains(id))
+            itemOrder.Add(id);
     }
 
     // Голосовая команда находит упомянутый предмет и меняет его ответ так же, как кнопка.
-    public bool SetStatusByVoice(string phrase)
+    public bool HandleVoiceAnswer(string phrase, out string feedback)
     {
-        if (completed || saving || statuses.Count == 0 || string.IsNullOrWhiteSpace(phrase))
+        feedback = null;
+        if (completed || saving || itemOrder.Count == 0)
             return false;
 
-        string command = phrase.ToLowerInvariant();
-        bool present = command.Contains("есть") || command.Contains("имеется");
-        bool missing = command.Contains("нет") || command.Contains("отсутствует");
-        if (!present && !missing)
-            return false;
-
-        string name = command
-            .Replace("есть", "")
-            .Replace("имеется", "")
-            .Replace("нет", "")
-            .Replace("отсутствует", "")
-            .Trim(' ', '.', ',', '!', '?');
-
-        var match = itemNames
-            .Select(pair => new
+        long? target = voiceItem;
+        Match selection = Regex.Match(phrase, @"^(?:выбери |выбрать )?позици[яию] (.+?)(?= (?:количество|есть|нет)(?: |$)|$)");
+        if (selection.Success)
+        {
+            if (!VoiceRouter.TryParseNumber(selection.Groups[1].Value, out int index) ||
+                index < 1 || index > itemOrder.Count)
             {
-                pair.Key,
-                pair.Value,
-                Score = TokenOverlap(pair.Value, name)
-            })
-            .OrderByDescending(item => item.Score)
-            .FirstOrDefault();
+                feedback = $"Назовите номер позиции от 1 до {itemOrder.Count}.";
+                return true;
+            }
 
-        if (match == null || match.Score == 0)
+            target = voiceItem = itemOrder[index - 1];
+            phrase = phrase.Substring(selection.Length).TrimStart();
+            if (phrase.Length == 0)
+            {
+                feedback = $"Выбрана позиция {index}: {itemNames[target.Value]}";
+                return true;
+            }
+        }
+
+        Match answer = Regex.Match(phrase, @"^(?:(?:отметь|укажи|поставь) )?(?:фактическое )?(количество|есть|нет|имеется|отсутствует)(?: (.*))?$");
+        if (!answer.Success)
             return false;
 
-        SetStatus(match.Key, present ? "present" : "missing");
-        SetMessage($"{match.Value}: {(present ? "есть" : "нет")}");
+        string command = answer.Groups[1].Value;
+        string argument = answer.Groups[2].Value;
+        bool quantityCommand = command == "количество";
+        int quantity = 0;
+        if (quantityCommand && !VoiceRouter.TryParseNumber(argument, out quantity))
+        {
+            feedback = "Назовите целое количество от 0 до 100 000.";
+            return true;
+        }
+
+        if (!quantityCommand && argument.Length > 0)
+        {
+            long[] matches = itemOrder.Where(id => VoiceRouter.Normalize(itemNames[id]) == argument).ToArray();
+            if (matches.Length == 0)
+                matches = itemOrder.Where(id => (" " + VoiceRouter.Normalize(itemNames[id]) + " ").Contains(" " + argument + " ")).ToArray();
+            target = matches.Length == 1 ? matches[0] : null;
+        }
+        else if (!target.HasValue && itemOrder.Count == 1)
+            target = itemOrder[0];
+
+        if (!target.HasValue)
+        {
+            feedback = "Сначала укажите номер строки. Например, «позиция два».";
+            return true;
+        }
+
+        long id = target.Value;
+        if (quantityCommand)
+            SetActualQuantity(id, quantity);
+        else
+            SetStatus(id, command == "есть" || command == "имеется" ? "present" : "missing");
+        feedback = $"{itemNames[id]}: {actualQuantities[id]} · {(statuses[id] == "missing" ? "нет" : "есть")}";
+        SetMessage(feedback);
         return true;
     }
 
     public void SaveByVoice() => OpenReport();
-
-    private static int TokenOverlap(string item, string spoken)
-    {
-        return spoken
-            .Split(new[] { ' ', '-', '_' }, StringSplitOptions.RemoveEmptyEntries)
-            .Count(token => token.Length > 1 &&
-                item.IndexOf(token, StringComparison.OrdinalIgnoreCase) >= 0);
-    }
 
     private void SetStatus(long id, string value)
     {
@@ -281,17 +310,26 @@ public sealed class InventoryChecklistController : MonoBehaviour
 
         if (serverBox == null && localBox == null)
         {
-            onDone(false, "Не удалось определить коробку для отчёта. Загрузите её данные и повторите.");
+            onDone(false, "Не удалось определить позицию МТР для отчёта. Загрузите её данные и повторите.");
             return;
         }
 
         string runId = Guid.NewGuid().ToString("D");
-        LocalInventoryBatch batch = LocalDatabase.Instance?.GetActiveInventoryBatch(SessionManager.UserId);
+        LocalDatabase database = LocalDatabase.Instance;
+        LocalInventoryBatch batch = database?.GetActiveInventoryBatch(SessionManager.DepartmentCode);
+        if (batch == null || !database.IsQrAssignedToBatch(batch.client_batch_id, qrCode) ||
+            database.HasCompletedBox(batch.client_batch_id, qrCode))
+        {
+            onDone(false, "Позиция уже проверена или отсутствует в активной описи отдела.");
+            return;
+        }
+
         var payload = new InventoryRunSyncDto
         {
             clientRunId = runId,
-            clientBatchId = batch?.client_batch_id,
-            expectedBoxCount = batch?.expected_box_count ?? 0,
+            clientBatchId = batch.client_batch_id,
+            expectedBoxCount = batch.expected_box_count,
+            departmentCode = batch.department_code,
             userId = SessionManager.UserId,
             qrCode = serverBox?.qrCode ?? qrCode,
             startedAt = startedAtUtc.ToUniversalTime().ToString("o"),
@@ -310,10 +348,6 @@ public sealed class InventoryChecklistController : MonoBehaviour
 
         try
         {
-            LocalDatabase database = LocalDatabase.Instance;
-            if (database == null || !database.IsReady)
-                throw new InvalidOperationException("Локальная база ещё не готова.");
-
             long cabinetId = serverBox?.boxId ?? localBox.id;
             long qrCodeId = serverBox?.qrCodeId ?? localBox.qr_code_id;
             string boxTitle = serverBox?.title ?? localBox.title ?? qrCode;

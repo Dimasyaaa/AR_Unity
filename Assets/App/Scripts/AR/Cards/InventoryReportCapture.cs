@@ -15,6 +15,18 @@ public sealed class InventoryReportCapture : MonoBehaviour
     private const int MaxReportPhotoBytes = 12 * 1024 * 1024;
     [SerializeField, Range(2f, 3f)] private float autoReturnDelaySeconds = 3f;
     public static InventoryReportCapture Active { get; private set; }
+    internal bool IsCameraOpen => cameraControls != null && cameraControls.activeInHierarchy;
+    internal bool IsTakingPhoto => takingPhoto;
+
+    internal bool TrySetVoiceNote(string text)
+    {
+        if (noteInput == null || !noteInput.isActiveAndEnabled || !noteInput.interactable ||
+            IsCameraOpen || dictationActive || sending || submitted)
+            return false;
+
+        noteInput.text = text;
+        return true;
+    }
 
     private InventoryChecklistController checklist;
     private Canvas canvas;
@@ -186,6 +198,7 @@ public sealed class InventoryReportCapture : MonoBehaviour
     private IEnumerator CaptureFrame()
     {
         // На один кадр скрываем экран камеры, чтобы элементы управления не попали в фото.
+        VoiceHelpController.Instance?.HideFeedback();
         canvas.enabled = false;
         yield return new WaitForEndOfFrame();
         string saved = null;
@@ -403,13 +416,13 @@ public sealed class InventoryReportCapture : MonoBehaviour
         autoReturnPending = true;
         UpdateReportButtons();
         reportStatus.text = (string.IsNullOrWhiteSpace(savedMessage) ? "Отчёт сохранён." : savedMessage) +
-                            $"\nЧерез {autoReturnDelaySeconds:0.#} сек. откроется сканер следующей коробки.";
+                            $"\nЧерез {autoReturnDelaySeconds:0.#} сек. откроется сканер для следующей позиции МТР.";
 
         yield return new WaitForSecondsRealtime(Mathf.Clamp(autoReturnDelaySeconds, 2f, 3f));
 
         LocalDatabase database = LocalDatabase.Instance;
         LocalInventoryBatch batch = database != null && database.IsReady
-            ? database.GetActiveInventoryBatch(SessionManager.UserId)
+            ? database.GetActiveInventoryBatch(SessionManager.DepartmentCode)
             : null;
         bool hasNextAssignedBox = batch != null &&
             database.GetCompletedBoxCount(batch.client_batch_id) < batch.expected_box_count;
@@ -424,7 +437,7 @@ public sealed class InventoryReportCapture : MonoBehaviour
             }
 
             Destroy(gameObject);
-            MainMenuManager.ResumeAssignedInventoryScan();
+            MainMenuManager.ResumeAssignedInventoryScan(batch.client_batch_id);
             yield break;
         }
 

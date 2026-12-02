@@ -1,4 +1,5 @@
 using Backend.Data;
+using Backend.Helpers;
 using Backend.Services;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -17,17 +18,17 @@ public static class InventoryEndpoints
     {
         // Современный адрес описывает содержимое именно коробки. Старый маршрут ниже
         // сохраняется, чтобы уже выпущенные сборки продолжали работать без изменений.
-        endpoints.MapGet("/api/inventory/boxes", async (string? qrCode, BoxRepository boxes) =>
+        endpoints.MapGet("/api/inventory/boxes", async (string? qrCode, Guid? clientBatchId, BoxRepository boxes) =>
         {
             if (string.IsNullOrWhiteSpace(qrCode))
                 return Results.BadRequest(new { success = false, message = "Укажите QR-код коробки." });
 
-            var box = await boxes.FindByQrCodeAsync(qrCode);
+            var box = await boxes.FindByQrCodeAsync(qrCode, clientBatchId);
             if (box is null)
                 return Results.NotFound(new { success = false, message = "Коробка с таким QR-кодом не найдена." });
 
             var (boxId, qrCodeId, title, normalizedCode, hasPhoto, contentType) = box.Value;
-            var items = await boxes.GetChecklistItemsAsync(boxId);
+            var items = await boxes.GetChecklistItemsAsync(boxId, clientBatchId);
             var photos = await boxes.GetBoxPhotosAsync(boxId, normalizedCode);
             var modelAvailable = await boxes.HasBoxModelAsync(boxId);
 
@@ -83,6 +84,19 @@ public static class InventoryEndpoints
         .WithTags("Inventory")
         .WithSummary("Получить GLB-модель содержимого коробки")
         .Produces(200).Produces(404);
+
+        endpoints.MapGet("/api/inventory/assignments/departments/{departmentCode}/overview", async (
+            string departmentCode, InventoryRunRepository runs) =>
+        {
+            if (!InventoryDepartments.IsValid(departmentCode))
+                return Results.BadRequest(new { success = false, message = "Неизвестный отдел." });
+
+            var overview = await runs.GetAssignmentOverviewForUserAsync(0, departmentCode);
+            return Results.Ok(overview);
+        })
+        .WithTags("Inventory")
+        .WithSummary("Получить активную опись и историю выбранного отдела")
+        .Produces<Contracts.InventoryAssignmentOverviewDto>(200).Produces(400);
 
         endpoints.MapGet("/api/inventory/assignments/active", async (InventoryRunRepository runs) =>
         {

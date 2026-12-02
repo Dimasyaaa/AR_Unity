@@ -28,10 +28,10 @@ public class QRNavigationController : MonoBehaviour
 
         if (SessionManager.IsLoggedIn && LocalDatabase.Instance != null && LocalDatabase.Instance.IsReady)
         {
-            LocalInventoryBatch activeBatch = LocalDatabase.Instance.GetActiveInventoryBatch(SessionManager.UserId);
+            LocalInventoryBatch activeBatch = LocalDatabase.Instance.GetActiveInventoryBatch(SessionManager.DepartmentCode);
             if (activeBatch == null)
             {
-                LocalInventoryBatch latestBatch = LocalDatabase.Instance.GetLatestInventoryBatch(SessionManager.UserId);
+                LocalInventoryBatch latestBatch = LocalDatabase.Instance.GetLatestInventoryBatch(SessionManager.DepartmentCode);
                 if (latestBatch != null && latestBatch.status == "completed")
                 {
                     SceneManager.LoadScene("StartScene");
