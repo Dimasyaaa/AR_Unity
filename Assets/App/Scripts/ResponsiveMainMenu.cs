@@ -119,7 +119,7 @@ public class ResponsiveMainMenu : MonoBehaviour
         Set("WifiButton", .08f, .49f, .025f, .085f, safeMin, safeMax);
         Set("UsbButton", .51f, .92f, .025f, .085f, safeMin, safeMax);
 
-        FitMenuText();
+        FitMenuText(portrait);
         SetTextWrapping("UserInfoText");
         SetTextWrapping("SyncStatusText");
         SetTextWrapping("BatchProgressText");
@@ -150,23 +150,20 @@ public class ResponsiveMainMenu : MonoBehaviour
         rect.offsetMax = Vector2.zero;
     }
 
-    private void FitMenuText()
+    private void FitMenuText(bool portrait)
     {
         // Модальные панели используют собственную раскладку, заданную в сцене и prefab.
         Transform instructions = transform.Find("InstructionsPanel");
         Transform voiceHelp = transform.Find("VoiceHelpUI");
-        Transform summary = transform.Find("BatchSummaryPanel");
         foreach (TMP_Text text in GetComponentsInChildren<TMP_Text>(true))
         {
             if ((instructions != null && text.transform.IsChildOf(instructions)) ||
-                (voiceHelp != null && text.transform.IsChildOf(voiceHelp)) ||
-                (summary != null && text.transform.IsChildOf(summary)))
+                (voiceHelp != null && text.transform.IsChildOf(voiceHelp)))
                 continue;
 
-            float maxSize = text.enableAutoSizing ? text.fontSizeMax : text.fontSize;
             text.enableAutoSizing = true;
-            text.fontSizeMin = 18;
-            text.fontSizeMax = Mathf.Clamp(maxSize, 18, 42);
+            text.fontSizeMin = portrait ? 27 : 21;
+            text.fontSizeMax = portrait ? 48 : 42;
             text.overflowMode = TextOverflowModes.Ellipsis;
             text.textWrappingMode = TextWrappingModes.NoWrap;
         }

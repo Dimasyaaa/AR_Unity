@@ -1,12 +1,10 @@
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using TMPro;
-using UnityEngine.UI;
 using ArInventory.Local;
 using ArInventory.Network;
 using System.Collections;
-using System.Collections.Generic;
-using System.Text;
+using System.Linq;
 
 /// <summary>Показывает выбранный отдел и обрабатывает кнопки главного меню.</summary>
 public class MainMenuManager : MonoBehaviour
@@ -17,13 +15,13 @@ public class MainMenuManager : MonoBehaviour
     [SerializeField] private GameObject instructionsPanel;
     [SerializeField] private TMP_Text userInfoText;
     [SerializeField] private TMP_Text batchProgressText;
-    [SerializeField] private GameObject batchSummaryPanel;
-    [SerializeField] private TMP_Text batchSummaryText;
+    [SerializeField] private InventorySummaryView batchSummaryPrefab;
 
     private bool assignmentRequestInProgress;
+    private InventorySummaryView batchSummary;
 
     public bool IsInstructionsOpen => instructionsPanel != null && instructionsPanel.activeSelf;
-    public bool IsSummaryOpen => batchSummaryPanel != null && batchSummaryPanel.activeSelf;
+    public bool IsSummaryOpen => batchSummary != null;
 
     private void OnEnable() => VoiceHelpController.VisibilityChanged += RefreshProgressVisibility;
     private void OnDisable() => VoiceHelpController.VisibilityChanged -= RefreshProgressVisibility;
@@ -44,8 +42,6 @@ public class MainMenuManager : MonoBehaviour
         if (userInfoText != null)
             userInfoText.text = $"Отдел: {SessionManager.DepartmentName}";
 
-        if (batchSummaryPanel != null)
-            batchSummaryPanel.SetActive(false);
         RefreshProgressVisibility();
         if (batchToResume != null)
         {
@@ -176,8 +172,8 @@ public class MainMenuManager : MonoBehaviour
     /// <summary>Открывает сканер только после получения или восстановления назначения.</summary>
     private void BeginQrScanner()
     {
-        if (batchSummaryPanel != null)
-            batchSummaryPanel.SetActive(false);
+        HideBatchSummary();
+        RefreshProgressVisibility();
         RefreshBatchProgress();
 
         QRScanner scanner = QRScanner.Instance;
@@ -218,33 +214,45 @@ public class MainMenuManager : MonoBehaviour
     /// <summary>Показывает итоговую таблицу последнего завершённого запуска.</summary>
     public void ShowBatchSummary()
     {
+        if (IsSummaryOpen)
+            return;
+
         LocalDatabase database = LocalDatabase.Instance;
         LocalInventoryBatch batch = database != null && database.IsReady
-            ? database.GetLatestInventoryBatch(SessionManager.DepartmentCode)
+            ? database.GetCompletedInventoryBatches(SessionManager.DepartmentCode, 1).FirstOrDefault()
             : null;
         if (batch == null)
         {
-            SetBatchMessage("Пока нет сохранённой общей инвентаризации.");
+            SetBatchMessage("Пока нет завершённой инвентаризации.");
             return;
         }
 
-        if (batchSummaryText != null)
+        if (batchSummaryPrefab == null)
         {
-            batchSummaryText.text = BuildBatchSummary(batch);
-            ResizeBatchSummary();
+            Debug.LogError("[Инвентаризация] Префаб итоговой сводки не назначен.", this);
+            return;
         }
-        if (batchSummaryPanel != null)
-            batchSummaryPanel.SetActive(true);
+
+        batchSummary = Instantiate(batchSummaryPrefab);
+        batchSummary.Bind(database.GetCompletedBoxCount(batch.client_batch_id), batch.expected_box_count,
+            database.GetInventoryBatchSummary(batch.client_batch_id), CloseBatchSummary);
         RefreshProgressVisibility();
     }
 
     /// <summary>Закрывает итоговую таблицу, оставляя общий прогресс доступным в меню.</summary>
     public void CloseBatchSummary()
     {
-        if (batchSummaryPanel != null)
-            batchSummaryPanel.SetActive(false);
+        HideBatchSummary();
         RefreshProgressVisibility();
         RefreshBatchProgress();
+    }
+
+    private void HideBatchSummary()
+    {
+        if (batchSummary == null) return;
+        batchSummary.gameObject.SetActive(false);
+        Destroy(batchSummary.gameObject);
+        batchSummary = null;
     }
 
     private void RefreshProgressVisibility()
@@ -348,7 +356,7 @@ public class MainMenuManager : MonoBehaviour
         {
             int completed = database.GetCompletedBoxCount(latest.client_batch_id);
             SetBatchMessage($"Инвентаризация завершена: проверено {completed} из {latest.expected_box_count} позиций МТР.");
-            if (showCompletedSummary && batchSummaryPanel != null)
+            if (showCompletedSummary)
                 ShowBatchSummary();
         }
     }
@@ -365,64 +373,6 @@ public class MainMenuManager : MonoBehaviour
             userInfoText.text = SessionManager.IsLoggedIn
                 ? $"Отдел: {SessionManager.DepartmentName}\n{text}"
                 : text;
-    }
-
-    private string BuildBatchSummary(LocalInventoryBatch batch)
-    {
-        List<LocalInventoryBatchSummaryRow> rows = LocalDatabase.Instance
-            .GetInventoryBatchSummary(batch.client_batch_id);
-        var summary = new StringBuilder();
-        int completedBoxes = LocalDatabase.Instance.GetCompletedBoxCount(batch.client_batch_id);
-        summary.AppendLine("<size=34><b>Итоги инвентаризации</b></size>");
-        summary.AppendLine($"<size=22><color=#34C88A>Проверено позиций МТР: {completedBoxes} из {batch.expected_box_count}</color></size>");
-        summary.AppendLine("<size=20><color=#8FA5C3>Учётное и фактическое количество указаны отдельно.</color></size>\n");
-
-        int boxNumber = 0;
-        string previousQr = null;
-        foreach (LocalInventoryBatchSummaryRow row in rows)
-        {
-            if (!string.Equals(previousQr, row.qrCode, System.StringComparison.Ordinal))
-            {
-                if (boxNumber > 0) summary.AppendLine();
-                boxNumber++;
-                previousQr = row.qrCode;
-                summary.AppendLine($"<size=25><b>{boxNumber:00}. {EscapeRichText(row.boxTitle)}</b></size>");
-                summary.AppendLine($"<size=18><color=#72B7F2>QR: {EscapeRichText(row.qrCode)}</color></size>");
-            }
-
-            string status = row.actualQuantity <= 0
-                ? "Нет"
-                : row.actualQuantity < row.expectedQuantity ? "Частично" : "Есть";
-            string statusColor = row.actualQuantity <= 0 ? "#FF7777" : row.actualQuantity < row.expectedQuantity ? "#F4C65E" : "#45D79A";
-            summary.AppendLine($"<size=19>• {EscapeRichText(row.itemName)}  <color=#AAB8CB>Учёт: {row.expectedQuantity} · Факт: {row.actualQuantity}</color>  <color={statusColor}><b>{status}</b></color></size>");
-        }
-
-        return summary.ToString();
-    }
-
-    private void ResizeBatchSummary()
-    {
-        // Высота содержимого подстраивается под число пунктов, поэтому прокрутка не уходит в пустое место.
-        if (batchSummaryText == null) return;
-        ScrollRect scroll = batchSummaryText.GetComponentInParent<ScrollRect>();
-        if (scroll == null || scroll.content == null || scroll.viewport == null) return;
-
-        Canvas.ForceUpdateCanvases();
-        float preferredHeight = batchSummaryText.GetPreferredValues(
-            batchSummaryText.text, batchSummaryText.rectTransform.rect.width, 0f).y;
-        float contentHeight = Mathf.Max(scroll.viewport.rect.height, preferredHeight + 48f);
-        batchSummaryText.rectTransform.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, contentHeight);
-        scroll.content.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, contentHeight);
-        Canvas.ForceUpdateCanvases();
-        scroll.verticalNormalizedPosition = 1f;
-    }
-
-    private static string EscapeRichText(string value)
-    {
-        return (value ?? string.Empty)
-            .Replace("&", "&amp;")
-            .Replace("<", "&lt;")
-            .Replace(">", "&gt;");
     }
 
     /// <summary>Снимает ожидание результата, если пользователь закрыл сканер.</summary>

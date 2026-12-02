@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
@@ -127,103 +128,113 @@ namespace ArInventory.Local
             onSuccess?.Invoke(response);
         }
 
-        /// <summary>Добавляет сканирование QR-кода в локальный журнал.</summary>
-        public void SendScan(
-            string qrCode,
-            Action<LocalScanResult> onSuccess,
-            Action<string> onError)
+        /// <summary>Записывает вход или выход отдела, в том числе в момент открытия локальной базы.</summary>
+        internal void LogDepartmentEvent(string departmentCode, string action, string comment)
         {
-            if (!LocalDatabase.Instance.IsReady)
+            var entry = new LocalInventorySession
             {
-                onError?.Invoke("База данных еще не готова");
-                return;
-            }
-
-            if (!SessionManager.IsLoggedIn)
-            {
-                onError?.Invoke("Пользователь не авторизован");
-                return;
-            }
-
-            var candidates = LocalDatabase.ExpandQr(qrCode);
-            LocalQrCode qr = LocalDatabase.Instance.Connection
-                .Table<LocalQrCode>()
-                .ToList()
-                .FirstOrDefault(q => q.is_active && candidates.Contains(q.code));
-
-            if (qr == null)
-            {
-                onError?.Invoke($"QR-код {qrCode} не найден");
-                return;
-            }
-
-            // Повтором считается сканирование того же QR этим же пользователем.
-            bool alreadyScanned = LocalDatabase.Instance.Connection
-                .Table<LocalInventorySession>()
-                .Where(s =>
-                    s.user_id == SessionManager.UserId &&
-                    s.qr_code_id == qr.id &&
-                    s.action == "scan")
-                .Count() > 0;
-
-            var session = new LocalInventorySession
-            {
-                user_id = SessionManager.UserId,
-                qr_code_id = qr.id,
-                action = "scan",
-                action_time = DateTime.Now,
-                comment = alreadyScanned
-                    ? "Повторное сканирование QR"
-                    : "Сканирование QR"
+                department_code = departmentCode,
+                action = action,
+                action_time = DateTime.UtcNow,
+                comment = comment
             };
-
-            LocalDatabase.Instance.Connection.Insert(session);
-
-            var response = new LocalScanResult
-            {
-                objectName = qr.object_name,
-                wasRepeated = alreadyScanned
-            };
-
-            onSuccess?.Invoke(response);
+            LocalDatabase database = LocalDatabase.GetOrCreate();
+            if (database.IsReady)
+                StoreEvent(database, entry, error => Debug.LogWarning("[Журнал] " + error));
+            else
+                StartCoroutine(StoreEventWhenReady(database, entry));
         }
 
-        /// <summary>Записывает завершённый расчёт как действие calc в локальный журнал.</summary>
-        public void LogCalculator(
-            string expression,
-            string result,
-            Action onSuccess,
-            Action<string> onError)
+        private IEnumerator StoreEventWhenReady(LocalDatabase database, LocalInventorySession entry)
         {
-            if (!LocalDatabase.Instance.IsReady)
-            {
-                onError?.Invoke("База данных еще не готова");
+            float deadline = Time.realtimeSinceStartup + 10f;
+            while (!database.IsReady && Time.realtimeSinceStartup < deadline)
+                yield return null;
+            StoreEvent(database, entry, error => Debug.LogWarning("[Журнал] " + error));
+        }
+
+        /// <summary>Записывает принятый QR даже тогда, когда его ещё нет в локальном справочнике.</summary>
+        public void SendScan(string qrCode, Action<LocalScanResult> onSuccess, Action<string> onError)
+        {
+            if (!TryGetDepartmentDatabase(out var database, onError))
                 return;
-            }
 
-            if (!SessionManager.IsLoggedIn)
+            var candidates = LocalDatabase.ExpandQr(qrCode);
+            LocalQrCode qr = database.Connection.Table<LocalQrCode>()
+                .ToList().FirstOrDefault(item => item.is_active && candidates.Contains(item.code));
+            string value = qr?.code ?? qrCode.Trim();
+            string departmentCode = SessionManager.DepartmentCode;
+            bool repeated = database.Connection.Table<LocalInventorySession>()
+                .Where(entry => entry.department_code == departmentCode && entry.action == "scan" && entry.qr_value == value)
+                .Count() > 0;
+            var entry = new LocalInventorySession
             {
-                onError?.Invoke("Пользователь не авторизован");
+                department_code = departmentCode,
+                qr_code_id = qr?.id,
+                qr_value = value,
+                action = "scan",
+                action_time = DateTime.UtcNow,
+                comment = repeated ? "Повторное сканирование QR" : "Сканирование QR"
+            };
+
+            if (StoreEvent(database, entry, onError))
+                onSuccess?.Invoke(new LocalScanResult { objectName = qr?.object_name ?? value, wasRepeated = repeated });
+        }
+
+        /// <summary>Записывает завершённый расчёт в журнал выбранного отдела.</summary>
+        public void LogCalculator(string expression, string result, Action onSuccess, Action<string> onError)
+        {
+            if (!TryGetDepartmentDatabase(out var database, onError))
                 return;
-            }
 
-            // Если для калькулятора создан отдельный QR, прикрепляем его к записи журнала.
-            LocalQrCode calcQr = LocalDatabase.Instance.Connection
-                .Table<LocalQrCode>()
-                .ToList()
-                .FirstOrDefault(q => q.code == "CALC_001");
-
-            var session = new LocalInventorySession
+            var entry = new LocalInventorySession
             {
-                user_id = SessionManager.UserId,
-                qr_code_id = calcQr?.id,
+                department_code = SessionManager.DepartmentCode,
+                qr_value = GameDataManager.LastScannedQR,
                 action = "calc",
-                action_time = DateTime.Now,
+                action_time = DateTime.UtcNow,
                 comment = $"Калькулятор: {expression} = {result}"
             };
 
-            LocalDatabase.Instance.Connection.Insert(session);
-            onSuccess?.Invoke();
+            if (StoreEvent(database, entry, onError))
+                onSuccess?.Invoke();
+        }
+
+        private static bool TryGetDepartmentDatabase(out LocalDatabase database, Action<string> onError)
+        {
+            database = LocalDatabase.Instance;
+            if (database == null || !database.IsReady)
+            {
+                onError?.Invoke("База данных ещё не готова.");
+                return false;
+            }
+            if (!SessionManager.IsLoggedIn)
+            {
+                onError?.Invoke("Сначала войдите в отдел.");
+                return false;
+            }
+            return true;
+        }
+
+        private static bool StoreEvent(LocalDatabase database, LocalInventorySession entry, Action<string> onError)
+        {
+            if (!database.IsReady)
+            {
+                onError?.Invoke("Не удалось записать событие: локальная база не готова.");
+                return false;
+            }
+            try
+            {
+                database.Connection.Insert(entry);
+            }
+            catch (Exception error)
+            {
+                onError?.Invoke("Не удалось записать событие: " + error.Message);
+                return false;
+            }
+
+            SyncManager.GetOrCreate().RequestJournalSync();
+            return true;
         }
 
         /// <summary>Убирает пробелы и знаки препинания для сравнения ФИО и названий отделов.</summary>

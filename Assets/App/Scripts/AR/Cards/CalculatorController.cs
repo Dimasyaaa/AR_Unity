@@ -42,10 +42,6 @@ public class CalculatorController : MonoBehaviour
     /// <summary>Подключает кнопки префаба к вычислениям и закрытию карточки.</summary>
     private void BindUI(Transform panel)
     {
-        var panelImage = panel.GetComponent<UnityEngine.UI.Image>();
-        if (panelImage != null)
-            ARCardSpawnUtility.AddPanelDepth(panelImage);
-
         var display = panel.Find("Display");
         displayText = display != null ? display.GetComponent<TMPro.TextMeshProUGUI>() : null;
         if (displayText == null)

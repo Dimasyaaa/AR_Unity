@@ -23,6 +23,8 @@ public class SyncSessionDto
 {
     public long userId { get; set; }
     public long qrCodeId { get; set; }
+    public string? departmentCode { get; set; }
+    public string? qrCode { get; set; }
     public string action { get; set; } = string.Empty;
     public string comment { get; set; } = string.Empty;
     public string actionTime { get; set; } = string.Empty;

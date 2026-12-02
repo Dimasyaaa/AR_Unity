@@ -107,9 +107,8 @@ namespace ArInventory.Network
             public string password;
         }
 
-        // Используется только этим клиентом: адрес выбирается из сохранённой настройки
-        // или из адресов по умолчанию для Unity Editor и Android.
-        private static string BaseUrl
+        // Запросы приложения и фоновая отправка журнала используют один адрес API.
+        internal static string BaseUrl
         {
             get
             {

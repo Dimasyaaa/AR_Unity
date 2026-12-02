@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using ArInventory.Network;
 using UnityEngine;
 using UnityEngine.Networking;
 
@@ -43,6 +44,121 @@ namespace ArInventory.Local
             StartCoroutine(SyncRoutine(baseUrl, onDone));
         }
 
+        private bool sendingJournal;
+        private bool journalSyncRequested;
+        private Coroutine journalSyncRoutine;
+
+        /// <summary>Пробует отправить сохранённые события, не задерживая смену сцены.</summary>
+        internal void RequestJournalSync()
+        {
+            journalSyncRequested = true;
+            if (journalSyncRoutine == null)
+                journalSyncRoutine = StartCoroutine(FlushRequestedJournal());
+        }
+
+        private IEnumerator FlushRequestedJournal()
+        {
+            yield return null;
+            while (journalSyncRequested)
+            {
+                journalSyncRequested = false;
+                yield return SendJournal(InventoryApiClient.BaseUrl, null);
+            }
+            journalSyncRoutine = null;
+        }
+
+        private IEnumerator SendJournal(string baseUrl, Action<string> onDone)
+        {
+            // Ручная синхронизация и фоновая отправка используют одну очередь SQLite.
+            while (sendingJournal)
+                yield return null;
+
+            sendingJournal = true;
+            try
+            {
+                var database = LocalDatabase.Instance;
+                if (database == null || !database.IsReady)
+                {
+                    onDone?.Invoke("Журнал: база не готова");
+                    yield break;
+                }
+
+                var connection = database.Connection;
+                var pending = connection.Table<LocalInventorySession>().Where(entry => !entry.synced)
+                    .OrderBy(entry => entry.id).ToList()
+                    .Where(entry => entry.user_id > 0 || !string.IsNullOrEmpty(entry.department_code))
+                    .ToList();
+                if (pending.Count == 0)
+                {
+                    onDone?.Invoke("Журнал: нет новых записей");
+                    yield break;
+                }
+
+                var payload = new SyncPayload();
+                foreach (var entry in pending)
+                {
+                    bool isDepartmentEvent = !string.IsNullOrEmpty(entry.department_code);
+                    var user = isDepartmentEvent ? null : connection.Find<LocalUser>(entry.user_id);
+                    // SQLite возвращает DateTime без часового пояса. Старые события писались
+                    // в локальном времени устройства, новые — в UTC.
+                    var time = DateTime.SpecifyKind(entry.action_time,
+                        isDepartmentEvent ? DateTimeKind.Utc : DateTimeKind.Local).ToUniversalTime();
+                    payload.items.Add(new SyncDto
+                    {
+                        departmentCode = entry.department_code,
+                        userId = entry.user_id,
+                        qrCodeId = entry.qr_code_id ?? 0,
+                        qrCode = entry.qr_value,
+                        action = entry.action,
+                        comment = entry.comment ?? string.Empty,
+                        actionTime = time.ToString("o", System.Globalization.CultureInfo.InvariantCulture),
+                        fullName = user?.full_name ?? string.Empty,
+                        department = user?.department ?? string.Empty
+                    });
+                }
+
+                using var request = new UnityWebRequest(baseUrl + "/api/sync/sessions", "POST");
+                request.SetRequestHeader("Content-Type", "application/json");
+                request.downloadHandler = new DownloadHandlerBuffer();
+                request.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(JsonUtility.ToJson(payload)));
+                request.timeout = 5;
+                yield return request.SendWebRequest();
+
+                if (request.result != UnityWebRequest.Result.Success)
+                {
+                    onDone?.Invoke("Журнал: " + FormatRequestError(request, baseUrl));
+                    yield break;
+                }
+
+                var response = JsonUtility.FromJson<SyncResult>(request.downloadHandler.text);
+                if (response != null && response.journalVersion < 2 &&
+                    pending.Any(entry => !string.IsNullOrEmpty(entry.department_code)))
+                {
+                    onDone?.Invoke("Журнал: сервер ещё не поддерживает события отделов");
+                    yield break;
+                }
+                if (response == null || response.imported + response.skipped != pending.Count)
+                {
+                    onDone?.Invoke("Журнал: сервер не подтвердил обработку событий");
+                    yield break;
+                }
+
+                connection.RunInTransaction(() =>
+                {
+                    foreach (var entry in pending)
+                    {
+                        entry.synced = true;
+                        connection.Update(entry);
+                    }
+                });
+                onDone?.Invoke($"Журнал: импортировано {response.imported}, пропущено {response.skipped}");
+            }
+            finally
+            {
+                sendingJournal = false;
+            }
+        }
+
         /// <summary>Отправляет обычные события журнала, затем по одному передаёт сохранённые проверки.</summary>
         private IEnumerator SyncRoutine(string baseUrl, Action<string> onDone)
         {
@@ -58,74 +174,8 @@ namespace ArInventory.Local
             }
             Debug.Log($"[Sync] Синхронизация через {baseUrl}");
 
-            // Сначала отправляем обычные события: вход, сканирование QR и расчёты.
-            var unsynced = LocalDatabase.Instance.Connection
-                .Table<LocalInventorySession>()
-                .Where(s => !s.synced)
-                .ToList();
-
-            // События общего терминала не требуют пользователя на сервере; отмечаем их локально.
-            var anonymousSessions = unsynced.Where(session => session.user_id == 0).ToList();
-            foreach (var session in anonymousSessions)
-            {
-                session.synced = true;
-                LocalDatabase.Instance.Connection.Update(session);
-            }
-            unsynced = unsynced.Where(session => session.user_id > 0).ToList();
-
-            string sessionSummary = anonymousSessions.Count > 0
-                ? "События общего режима оставлены без пользователя"
-                : "Нет новых записей";
-            if (unsynced.Count > 0)
-            {
-                var payload = new SyncPayload();
-                payload.items = unsynced.Select(s =>
-                {
-                    var u = LocalDatabase.Instance.Connection
-                        .Table<LocalUser>()
-                        .FirstOrDefault(x => x.id == s.user_id);
-
-                    return new SyncDto
-                    {
-                        userId = s.user_id,
-                        qrCodeId = s.qr_code_id ?? 0,
-                        action = s.action,
-                        comment = s.comment ?? "",
-                        actionTime = s.action_time.ToString("o", System.Globalization.CultureInfo.InvariantCulture),
-                        fullName = u != null ? u.full_name : "",
-                        department = u != null ? u.department : ""
-                    };
-                }).ToList();
-
-                string json = JsonUtility.ToJson(payload);
-                using (var req = new UnityWebRequest(baseUrl + "/api/sync/sessions", "POST"))
-                {
-                    req.SetRequestHeader("Content-Type", "application/json");
-                    req.downloadHandler = new DownloadHandlerBuffer();
-                    req.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(json));
-                    req.timeout = 5;
-
-                    yield return req.SendWebRequest();
-
-                    if (req.result == UnityWebRequest.Result.Success)
-                    {
-                        foreach (var s in unsynced)
-                        {
-                            s.synced = true;
-                            LocalDatabase.Instance.Connection.Update(s);
-                        }
-                        var res = JsonUtility.FromJson<SyncResult>(req.downloadHandler.text);
-                        sessionSummary = res != null
-                            ? $"Журнал: импортировано {res.imported}, пропущено {res.skipped}"
-                            : "Журнал: сервер ответил, но вернул некорректный результат";
-                    }
-                    else
-                    {
-                        onDone?.Invoke($"Ошибка синхронизации журнала: {FormatRequestError(req, baseUrl)}");
-                        yield break;
-                    }
-                }
-            }
+            string sessionSummary = string.Empty;
+            yield return SendJournal(baseUrl, message => sessionSummary = message);
 
             // Отдельно отправляем отчёты с фотографиями; голосовой комментарий необязателен.
             var pendingRuns = LocalDatabase.Instance.Connection.Query<LocalInventoryRun>(
@@ -337,7 +387,9 @@ namespace ArInventory.Local
     public class SyncDto
     {
         public long userId;
+        public string departmentCode;
         public long qrCodeId;
+        public string qrCode;
         public string action;
         public string comment;
         public string actionTime;
@@ -347,7 +399,7 @@ namespace ArInventory.Local
 
     /// <summary>Счётчики обработки обычных событий сервером.</summary>
     [Serializable]
-    public class SyncResult { public int imported; public int skipped; }
+    public class SyncResult { public int imported; public int skipped; public int journalVersion; }
 
     /// <summary>Пакет завершённых проверок для API.</summary>
     [Serializable]

@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using Backend.Contracts; // SyncSessionDto
+using Backend.Helpers;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace Backend.Data;
 
@@ -10,7 +12,7 @@ namespace Backend.Data;
 /// Слой доступа к таблице "inventory_sessions" (журнал событий).
 /// Сюда перенесена логика из эндпоинтов:
 /// - GET/DELETE /api/admin/sessions (просмотр и очистка журнала)
-/// - POST /api/sync/sessions (приём событий из старых локальных журналов)
+/// - POST /api/sync/sessions (приём событий из локального журнала)
 /// </summary>
 public class SessionRepository
 {
@@ -45,7 +47,7 @@ public class SessionRepository
             {
                 id = reader.GetInt64(0),
                 action = reader.GetString(1),
-                actionTime = reader.GetDateTime(2),
+                actionTime = DateTime.SpecifyKind(reader.GetDateTime(2), DateTimeKind.Utc),
                 comment = reader.IsDBNull(3) ? null : reader.GetString(3),
                 department = reader.GetString(4),
                 qrCode = reader.IsDBNull(5) ? null : reader.GetString(5),
@@ -77,102 +79,107 @@ public class SessionRepository
         return await cmd.ExecuteNonQueryAsync();
     }
 
-    /// <summary>
-    /// Офлайн-синхронизация записей с мобильного приложения (POST /api/sync/sessions).
-    /// Логика 1-в-1 из оригинала:
-    /// 1. Пытаемся найти пользователя по ФИО+Отдел (надежнее при смене устройств).
-    /// 2. Если не нашли, пытаемся найти по userId (запасной вариант).
-    /// 3. Если пользователя нет, пропускаем запись (skipped).
-    /// 4. Проверяем существование qrCodeId, если его нет в БД, сохраняем как NULL.
-    /// 5. Используем INSERT ... WHERE NOT EXISTS для идемпотентности (защита от дублей при повторной отправке).
-    /// </summary>
+    /// <summary>Принимает события отделов и поддерживает отправку старых журналов сотрудников.</summary>
     public async Task<(int imported, int skipped)> SyncSessionsAsync(List<SyncSessionDto> items)
     {
         int imported = 0;
-        int skipped =  0; // Изначально 0, увеличиваем при пропуске
-
+        int skipped = 0;
         await using var conn = await _dataSource.OpenConnectionAsync();
 
-        foreach (var s in items)
+        foreach (var entry in items)
         {
-            long userId = 0;
-
-            // 1) Ищем по ФИО + отдел
-            if (!string.IsNullOrWhiteSpace(s.fullName) && !string.IsNullOrWhiteSpace(s.department))
+            string? departmentCode = entry.departmentCode?.Trim();
+            long? legacyUserId = null;
+            if (!string.IsNullOrEmpty(departmentCode))
             {
-                await using var ucmd = new NpgsqlCommand(@"
-                    SELECT id FROM inventory_archive.users
-                    WHERE lower(full_name) = lower(@fn) AND lower(department) = lower(@dep)", conn);
-                ucmd.Parameters.AddWithValue("@fn", s.fullName.Trim());
-                ucmd.Parameters.AddWithValue("@dep", s.department.Trim());
-                
-                var r = await ucmd.ExecuteScalarAsync();
-                if (r != null) userId = Convert.ToInt64(r);
+                if (!InventoryDepartments.IsValid(departmentCode) ||
+                    entry.action is not ("login" or "logout" or "scan" or "calc"))
+                {
+                    skipped++;
+                    continue;
+                }
             }
-
-            // 2) Запасной вариант — по id
-            if (userId == 0)
+            else
             {
-                await using var ucmd2 = new NpgsqlCommand("SELECT id FROM inventory_archive.users WHERE id = @id", conn);
-                ucmd2.Parameters.AddWithValue("@id", s.userId);
-                var r2 = await ucmd2.ExecuteScalarAsync();
-                
-                // Должна быть только эта строка:
-                if (r2 != null) 
-                    userId = Convert.ToInt64(r2);
+                departmentCode = null;
+                legacyUserId = await FindLegacyUserId(conn, entry);
+                if (!legacyUserId.HasValue)
+                {
+                    skipped++;
+                    continue;
+                }
             }
 
-            // Если пользователя так и не нашли, пропускаем эту запись
-            if (userId == 0) 
-            { 
-                skipped++; 
-                continue; 
-            }
+            long? qrCodeId = await FindQrCodeId(conn, entry);
+            string? comment = string.IsNullOrWhiteSpace(entry.comment) ? null : entry.comment;
+            if (!qrCodeId.HasValue && entry.action == "scan" && !string.IsNullOrWhiteSpace(entry.qrCode))
+                comment = $"{comment ?? "Сканирование QR"}: {entry.qrCode.Trim()}";
 
-            // QR: если есть в базе — привязываем, иначе NULL
-            object qrParam = DBNull.Value;
-            if (s.qrCodeId > 0)
-            {
-                await using var qcmd = new NpgsqlCommand("SELECT id FROM qr_codes WHERE id = @id", conn);
-                qcmd.Parameters.AddWithValue("@id", s.qrCodeId);
-                if (await qcmd.ExecuteScalarAsync() != null) 
-                    qrParam = s.qrCodeId;
-            }
-
-            // Разбираем время из ISO-строки; если не вышло — берём текущее UTC
-            DateTime time = DateTime.UtcNow;
-            if (!string.IsNullOrWhiteSpace(s.actionTime) &&
-                DateTime.TryParse(s.actionTime, System.Globalization.CultureInfo.InvariantCulture,
-                    System.Globalization.DateTimeStyles.RoundtripKind, out var parsed))
-            {
-                time = DateTime.SpecifyKind(parsed, DateTimeKind.Utc);
-            }
-
-            // Вставка с защитой от дубликатов (идемпотентность)
-            await using var cmd = new NpgsqlCommand(@"
-                INSERT INTO inventory_sessions (legacy_user_id, qr_code_id, action, comment, action_time)
-                SELECT @userId, @qrId, @action, @comment, @time
+            DateTime time = TimeHelper.ParseTime(entry.actionTime, DateTimeOffset.UtcNow).UtcDateTime;
+            await using var command = new NpgsqlCommand(@"
+                INSERT INTO inventory_sessions (legacy_user_id, department_code, qr_code_id, action, comment, action_time)
+                SELECT @userId, @departmentCode, @qrId, @action, @comment, @time
                 WHERE NOT EXISTS (
                     SELECT 1 FROM inventory_sessions existing
-                    WHERE existing.legacy_user_id = @userId
+                    WHERE existing.legacy_user_id IS NOT DISTINCT FROM @userId
+                      AND existing.department_code IS NOT DISTINCT FROM @departmentCode
                       AND existing.qr_code_id IS NOT DISTINCT FROM @qrId
                       AND existing.action = @action
                       AND existing.comment IS NOT DISTINCT FROM @comment
                       AND existing.action_time = @time
                 )", conn);
-            
-            cmd.Parameters.AddWithValue("@userId", userId);
-            cmd.Parameters.AddWithValue("@qrId", qrParam);
-            cmd.Parameters.AddWithValue("@action", s.action);
-            cmd.Parameters.AddWithValue("@comment", string.IsNullOrEmpty(s.comment) ? (object)DBNull.Value : s.comment);
-            cmd.Parameters.AddWithValue("@time", time);
-            
-            if (await cmd.ExecuteNonQueryAsync() > 0) 
-                imported++;
-            else 
-                skipped++; // Запись уже существовала, считаем как пропущенную (или можно считать дубликатом, как в оригинале)
+            command.Parameters.Add("userId", NpgsqlDbType.Bigint).Value = (object?)legacyUserId ?? DBNull.Value;
+            command.Parameters.Add("departmentCode", NpgsqlDbType.Text).Value = (object?)departmentCode ?? DBNull.Value;
+            command.Parameters.Add("qrId", NpgsqlDbType.Bigint).Value = (object?)qrCodeId ?? DBNull.Value;
+            command.Parameters.AddWithValue("action", entry.action);
+            command.Parameters.Add("comment", NpgsqlDbType.Text).Value = (object?)comment ?? DBNull.Value;
+            command.Parameters.AddWithValue("time", time);
+
+            if (await command.ExecuteNonQueryAsync() > 0) imported++;
+            else skipped++;
         }
 
         return (imported, skipped);
+    }
+
+    private static async Task<long?> FindLegacyUserId(NpgsqlConnection connection, SyncSessionDto entry)
+    {
+        if (!string.IsNullOrWhiteSpace(entry.fullName) && !string.IsNullOrWhiteSpace(entry.department))
+        {
+            await using var byName = new NpgsqlCommand(@"
+                SELECT id FROM inventory_archive.users
+                WHERE lower(full_name) = lower(@name) AND lower(department) = lower(@department)
+                ORDER BY id LIMIT 1", connection);
+            byName.Parameters.AddWithValue("name", entry.fullName.Trim());
+            byName.Parameters.AddWithValue("department", entry.department.Trim());
+            var found = await byName.ExecuteScalarAsync();
+            if (found != null) return Convert.ToInt64(found);
+        }
+
+        if (entry.userId <= 0) return null;
+        await using var byId = new NpgsqlCommand("SELECT id FROM inventory_archive.users WHERE id = @id", connection);
+        byId.Parameters.AddWithValue("id", entry.userId);
+        var matched = await byId.ExecuteScalarAsync();
+        return matched == null ? null : Convert.ToInt64(matched);
+    }
+
+    private static async Task<long?> FindQrCodeId(NpgsqlConnection connection, SyncSessionDto entry)
+    {
+        if (!string.IsNullOrWhiteSpace(entry.qrCode))
+        {
+            var codes = QrHelper.ExpandQr(entry.qrCode).ToArray();
+            await using var byCode = new NpgsqlCommand(@"
+                SELECT id FROM qr_codes WHERE code = ANY(@codes)
+                ORDER BY array_position(@codes, code) LIMIT 1", connection);
+            byCode.Parameters.AddWithValue("codes", NpgsqlDbType.Array | NpgsqlDbType.Text, codes);
+            var found = await byCode.ExecuteScalarAsync();
+            return found == null ? null : Convert.ToInt64(found);
+        }
+
+        if (entry.qrCodeId <= 0) return null;
+        await using var byId = new NpgsqlCommand("SELECT id FROM qr_codes WHERE id = @id", connection);
+        byId.Parameters.AddWithValue("id", entry.qrCodeId);
+        var matched = await byId.ExecuteScalarAsync();
+        return matched == null ? null : Convert.ToInt64(matched);
     }
 }

@@ -1,6 +1,5 @@
 using TMPro;
 using UnityEngine;
-using UnityEngine.UI;
 
 /// <summary>
 /// Раскладывает готовые элементы сцены выбора инвентаризации с учётом ориентации и safe area.
@@ -55,7 +54,7 @@ public sealed class ResponsiveInventorySelection : MonoBehaviour
         if (portrait)
         {
             SetRect("ScreenTitle", .06f, .86f, .89f, .97f, safeMin, safeMax);
-            SetRect("StatusText", .07f, .93f, .81f, .875f, safeMin, safeMax);
+            SetRect("StatusText", .07f, .93f, .80f, .885f, safeMin, safeMax);
             SetRect("AssignmentScroll", .045f, .955f, .415f, .79f, safeMin, safeMax);
             SetRect("HistoryScroll", .045f, .955f, .185f, .395f, safeMin, safeMax);
             SetRect("StartInventoryButton", .07f, .93f, .095f, .16f, safeMin, safeMax);
@@ -72,16 +71,12 @@ public sealed class ResponsiveInventorySelection : MonoBehaviour
         }
 
         SetRect("HelpButton", portrait ? .88f : .91f, .97f, .90f, .965f, safeMin, safeMax);
-        ConfigureText("ScreenTitle", 26f, 48f, TextAlignmentOptions.Center, TextOverflowModes.Ellipsis);
-        ConfigureText("StatusText", 14f, 24f, TextAlignmentOptions.Center, TextOverflowModes.Ellipsis);
-        ConfigureText("AssignmentText", 14f, 25f, TextAlignmentOptions.TopLeft, TextOverflowModes.Overflow);
-        ConfigureText("HistoryText", 14f, 23f, TextAlignmentOptions.TopLeft, TextOverflowModes.Overflow);
-        ConfigureText("StartInventoryButton", 16f, 30f, TextAlignmentOptions.Center, TextOverflowModes.Ellipsis);
-        ConfigureText("BackToMenuButton", 16f, 30f, TextAlignmentOptions.Center, TextOverflowModes.Ellipsis);
-
-        // Прокручиваемые тексты расширяются по высоте и сохраняют общий верхний край.
-        ConfigureScrollContent("AssignmentScroll", "AssignmentText");
-        ConfigureScrollContent("HistoryScroll", "HistoryText");
+        ConfigureText("ScreenTitle", portrait ? 54f : 48f, true);
+        ConfigureText("StatusText", portrait ? 34f : 29f, true);
+        ConfigureText("AssignmentText", portrait ? 37f : 32f, false);
+        ConfigureText("HistoryText", portrait ? 36f : 32f, false);
+        ConfigureText("StartInventoryButton", portrait ? 44f : 35f, true);
+        ConfigureText("BackToMenuButton", portrait ? 44f : 35f, true);
 
         lastScreenSize = new Vector2Int(Screen.width, Screen.height);
         lastCanvasSize = new Vector2Int(
@@ -108,31 +103,7 @@ public sealed class ResponsiveInventorySelection : MonoBehaviour
         rect.offsetMax = Vector2.zero;
     }
 
-    private void ConfigureScrollContent(string scrollName, string contentName)
-    {
-        Transform scrollTransform = FindChild(transform, scrollName);
-        Transform contentTransform = FindChild(transform, contentName);
-        if (scrollTransform == null || !(contentTransform is RectTransform content))
-            return;
-
-        ScrollRect scroll = scrollTransform.GetComponent<ScrollRect>();
-        if (scroll == null)
-            return;
-
-        scroll.viewport = scrollTransform as RectTransform;
-        scroll.content = content;
-        scroll.horizontal = false;
-        scroll.vertical = true;
-
-        content.anchorMin = new Vector2(0f, 1f);
-        content.anchorMax = new Vector2(1f, 1f);
-        content.pivot = new Vector2(.5f, 1f);
-        content.anchoredPosition = new Vector2(0f, -14f);
-        content.sizeDelta = new Vector2(-32f, 0f);
-    }
-
-    private void ConfigureText(string objectName, float minSize, float maxSize,
-        TextAlignmentOptions alignment, TextOverflowModes overflow)
+    private void ConfigureText(string objectName, float size, bool fit)
     {
         Transform item = FindChild(transform, objectName);
         if (item == null)
@@ -140,12 +111,14 @@ public sealed class ResponsiveInventorySelection : MonoBehaviour
 
         foreach (TMP_Text text in item.GetComponentsInChildren<TMP_Text>(true))
         {
-            text.enableAutoSizing = true;
-            text.fontSizeMin = minSize;
-            text.fontSizeMax = maxSize;
-            text.alignment = alignment;
+            // Списки растут через Content Size Fitter, поэтому шрифт в них не уменьшается.
+            text.enableAutoSizing = fit;
+            text.fontSize = size;
+            text.fontSizeMin = size * .72f;
+            text.fontSizeMax = size;
+            text.alignment = fit ? TextAlignmentOptions.Center : TextAlignmentOptions.TopLeft;
             text.textWrappingMode = TextWrappingModes.Normal;
-            text.overflowMode = overflow;
+            text.overflowMode = fit ? TextOverflowModes.Ellipsis : TextOverflowModes.Overflow;
             text.raycastTarget = false;
         }
     }

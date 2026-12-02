@@ -63,7 +63,6 @@ public class ImageCardController : MonoBehaviour
 
     private void BindUI(Transform panel)
     {
-        ARCardSpawnUtility.AddPanelDepth(panel.GetComponent<Image>());
         Transform sheet = panel.Find("Sheet");
         rawImage = sheet != null ? sheet.GetComponent<RawImage>() : null;
         imageRect = sheet as RectTransform;
@@ -81,8 +80,6 @@ public class ImageCardController : MonoBehaviour
         if (previousButton != null) previousButton.onClick.AddListener(ShowPreviousPage);
         if (nextButton != null) nextButton.onClick.AddListener(ShowNextPage);
         if (closeButton != null) closeButton.onClick.AddListener(() => ARCardModeSelector.CloseCard(gameObject));
-        SetButtonText(previousButton, "‹");
-        SetButtonText(nextButton, "›");
         UpdatePageButtons();
     }
 
@@ -223,12 +220,6 @@ public class ImageCardController : MonoBehaviour
             nextButton.gameObject.SetActive(hasMultiplePages);
             nextButton.interactable = index >= 0 && index < pages.Length - 1;
         }
-    }
-
-    private static void SetButtonText(Button button, string value)
-    {
-        TMP_Text label = button != null ? button.GetComponentInChildren<TMP_Text>(true) : null;
-        if (label != null) label.text = value;
     }
 
     private void ClearLoadedPhotos()

@@ -634,6 +634,11 @@ public sealed class VoiceRouter : MonoBehaviour
         bool applied = false;
         foreach (Transform card in cards)
         {
+            if (ARCardModeSelector.TryScaleOverlay(card, factor, reset))
+            {
+                applied = true;
+                continue;
+            }
             if (card.TryGetComponent(out BoxModelGestureController model))
             {
                 applied |= model.TryScale(factor, reset);

@@ -114,6 +114,8 @@ public sealed class InventoryChecklistController : MonoBehaviour
 
         if (items.Length == 0)
             SetMessage("Для этого QR-кода нет позиций в перечне.");
+        else if (items.Length == 1 && string.Equals(items[0].name, response.title, StringComparison.Ordinal))
+            SetMessage("Укажите фактическое количество и наличие.");
         else
             SetMessage($"{response.title} · позиций: {items.Length}");
     }

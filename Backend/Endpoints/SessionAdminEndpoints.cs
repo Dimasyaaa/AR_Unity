@@ -45,10 +45,10 @@ public static class SessionAdminEndpoints
         endpoints.MapPost("/api/sync/sessions", async (SyncPayloadDto payload, SessionRepository sessions) =>
         {
             if (payload?.items == null || payload.items.Count == 0)
-                return Results.Ok(new { imported = 0, skipped = 0 });
+                return Results.Ok(new { imported = 0, skipped = 0, journalVersion = 2 });
 
             var result = await sessions.SyncSessionsAsync(payload.items);
-            return Results.Ok(new { imported = result.imported, skipped = result.skipped });
+            return Results.Ok(new { imported = result.imported, skipped = result.skipped, journalVersion = 2 });
         })
         .WithTags("Public") // Оставлен тег Public, так как вызывается с телефона без админской авторизации
         .WithSummary("Синхронизация офлайн-сессий")

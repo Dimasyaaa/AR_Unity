@@ -1,3 +1,5 @@
+using ArInventory.Local;
+
 /// <summary>Хранит выбранный отдел до выхода или закрытия приложения.</summary>
 public static class SessionManager
 {
@@ -19,10 +21,14 @@ public static class SessionManager
     {
         DepartmentCode = departmentCode;
         DepartmentName = department;
+        LocalClient.GetOrCreate().LogDepartmentEvent(departmentCode, "login", "Вход в систему");
     }
 
     public static void SignOut()
     {
+        if (IsLoggedIn)
+            LocalClient.GetOrCreate().LogDepartmentEvent(DepartmentCode, "logout", "Выход из системы");
+
         DepartmentCode = null;
         DepartmentName = null;
         GameDataManager.LastScannedQR = null;

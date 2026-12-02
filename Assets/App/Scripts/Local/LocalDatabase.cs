@@ -677,6 +677,7 @@ namespace ArInventory.Local
                 db.Insert(new LocalInventorySession
                 {
                     user_id = report.userId,
+                    department_code = report.departmentCode,
                     qr_code_id = qrCodeId,
                     action = "inventory",
                     action_time = System.DateTime.Parse(report.completedAt, null, System.Globalization.DateTimeStyles.RoundtripKind),

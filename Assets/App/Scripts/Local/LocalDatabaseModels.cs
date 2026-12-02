@@ -27,7 +27,7 @@ namespace ArInventory.Local
         public bool is_active { get; set; }
     }
 
-    /// <summary>Событие пользователя, которое ожидает отправки в общий журнал сервера.</summary>
+    /// <summary>Локальное событие отдела или сотрудника для общего журнала сервера.</summary>
     [Table("inventory_sessions")]
     public class LocalInventorySession
     {
@@ -35,7 +35,9 @@ namespace ArInventory.Local
         public long id { get; set; }
 
         public long user_id { get; set; }
+        public string department_code { get; set; }
         public long? qr_code_id { get; set; }
+        public string qr_value { get; set; }
         public string action { get; set; }
         public System.DateTime action_time { get; set; }
         public string comment { get; set; }

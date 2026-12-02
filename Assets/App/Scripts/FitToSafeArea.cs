@@ -63,7 +63,7 @@ public class FitToSafeArea : MonoBehaviour
         Place("LoginStatusText", fieldLeft, .28f, fieldRight, .38f);
         Place("LoginButton", fieldLeft, .10f, fieldRight, .22f);
 
-        FitText(panel);
+        FitText(panel, portrait);
         Transform help = panel.Find("HelpButton");
         if (help == null) help = canvas.Find("HelpButton");
         if (help is RectTransform helpRect)
@@ -96,17 +96,21 @@ public class FitToSafeArea : MonoBehaviour
         rect.offsetMax = Vector2.zero;
     }
 
-    private static void FitText(Transform root)
+    private static void FitText(Transform root, bool portrait)
     {
         // Ограничиваем размер текста и показываем многоточие вместо выхода за границы.
         foreach (TMP_Text text in root.GetComponentsInChildren<TMP_Text>(true))
         {
             text.enableAutoSizing = true;
-            text.fontSizeMin = 18;
-            text.fontSizeMax = 42;
+            text.fontSizeMin = portrait ? 24 : 20;
+            text.fontSizeMax = portrait ? 46 : 42;
             text.overflowMode = TextOverflowModes.Ellipsis;
             text.textWrappingMode = TextWrappingModes.NoWrap;
         }
+
+        var status = root.Find("LoginStatusText")?.GetComponent<TMP_Text>();
+        if (status != null)
+            status.textWrappingMode = TextWrappingModes.Normal;
 
         TMP_Dropdown dropdown = root.Find("DepartmentDropdown")?.GetComponent<TMP_Dropdown>();
         if (dropdown != null && dropdown.captionText != null)

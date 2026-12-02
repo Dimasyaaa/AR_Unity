@@ -5,7 +5,6 @@ using UnityEngine.XR.ARFoundation;
 using UnityEngine.XR.ARSubsystems;
 using UnityEngine.XR.Templates.AR;
 using UnityEngine.XR.Interaction.Toolkit.Samples.StarterAssets;
-using UnityEngine.UI;
 
 /// <summary>Выбирает карточку для размещения и управляет режимом штатного AR-спавнера.</summary>
 public static class ARCardSpawnUtility
@@ -18,22 +17,6 @@ public static class ARCardSpawnUtility
     private static void StartWithPlacementDisabled()
     {
         DisablePlacement();
-    }
-
-    /// <summary>Добавляет панели мягкую тень, сохраняя её объём в самом префабе.</summary>
-    public static void AddPanelDepth(Image panelImage)
-    {
-        if (panelImage == null)
-            return;
-
-        if (!panelImage.TryGetComponent(out Shadow shadow))
-            shadow = panelImage.gameObject.AddComponent<Shadow>();
-        shadow.effectColor = new Color(0f, 0f, 0f, 0.55f);
-        shadow.effectDistance = new Vector2(16f, -16f);
-        shadow.useGraphicAlpha = true;
-
-        // Объём панели задаётся геометрией префаба: созданный здесь куб может
-        // оказаться перед Canvas при изменении направления карточки.
     }
 
     /// <summary>Выбирает префаб и включает ожидание касания поверхности для размещения.</summary>

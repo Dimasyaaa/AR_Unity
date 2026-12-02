@@ -118,7 +118,7 @@ public sealed class InventoryReportCapture : MonoBehaviour
         cameraBack = cameraFooter != null ? cameraFooter.Find("CameraBackButton")?.GetComponent<Button>() : null;
         shutter = cameraFooter != null ? cameraFooter.Find("ShutterButton")?.GetComponent<Button>() : null;
         reportStatus = reportPanel != null ? reportPanel.Find("ReportStatus")?.GetComponent<TextMeshProUGUI>() : null;
-        noteInput = reportPanel != null ? reportPanel.Find("VoiceActions/NoteInput")?.GetComponent<TMP_InputField>() : null;
+        noteInput = reportPanel != null ? reportPanel.Find("NoteInput")?.GetComponent<TMP_InputField>() : null;
         addPhoto = voiceActions != null ? voiceActions.Find("AddPhotoButton")?.GetComponent<Button>() : null;
         record = voiceActions != null ? voiceActions.Find("RecordButton")?.GetComponent<Button>() : null;
         play = voiceActions != null ? voiceActions.Find("PlayButton")?.GetComponent<Button>() : null;
@@ -415,10 +415,6 @@ public sealed class InventoryReportCapture : MonoBehaviour
     {
         autoReturnPending = true;
         UpdateReportButtons();
-        reportStatus.text = (string.IsNullOrWhiteSpace(savedMessage) ? "Отчёт сохранён." : savedMessage) +
-                            $"\nЧерез {autoReturnDelaySeconds:0.#} сек. откроется сканер для следующей позиции МТР.";
-
-        yield return new WaitForSecondsRealtime(Mathf.Clamp(autoReturnDelaySeconds, 2f, 3f));
 
         LocalDatabase database = LocalDatabase.Instance;
         LocalInventoryBatch batch = database != null && database.IsReady
@@ -426,6 +422,12 @@ public sealed class InventoryReportCapture : MonoBehaviour
             : null;
         bool hasNextAssignedBox = batch != null &&
             database.GetCompletedBoxCount(batch.client_batch_id) < batch.expected_box_count;
+        string nextScreen = hasNextAssignedBox ? "сканер для следующей позиции МТР" : "итоговая сводка";
+        float delay = Mathf.Clamp(autoReturnDelaySeconds, 2f, 3f);
+        reportStatus.text = (string.IsNullOrWhiteSpace(savedMessage) ? "Отчёт сохранён." : savedMessage) +
+                            $"\nЧерез {delay:0.#} сек. откроется {nextScreen}.";
+
+        yield return new WaitForSecondsRealtime(delay);
 
         if (hasNextAssignedBox)
         {
