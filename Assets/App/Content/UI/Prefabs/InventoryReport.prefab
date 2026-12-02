@@ -1220,6 +1220,7 @@ GameObject:
   m_Component:
   - component: {fileID: 2021374873212056135}
   - component: {fileID: 6188115213530523941}
+  - component: {fileID: 7971377110060166603}
   m_Layer: 5
   m_Name: SafeArea
   m_TagString: Untagged
@@ -1257,6 +1258,18 @@ CanvasRenderer:
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 2960812786548294339}
   m_CullTransparentMesh: 1
+--- !u!114 &7971377110060166603
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 2960812786548294339}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: c7dad8637d2b4a64c87e341074b054b3, type: 3}
+  m_Name:
+  m_EditorClassIdentifier: Assembly-CSharp::ScreenSafeArea
 --- !u!1 &3016619741135873257
 GameObject:
   m_ObjectHideFlags: 0
@@ -2566,6 +2579,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 5d04688b0d414a8db23a533effecd750, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::InventoryReportCapture
+  autoReturnDelaySeconds: 3
 --- !u!82 &8353924525641233265
 AudioSource:
   m_ObjectHideFlags: 0

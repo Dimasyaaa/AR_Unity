@@ -30,9 +30,6 @@ public sealed class InventoryReportCapture : MonoBehaviour
 
     private InventoryChecklistController checklist;
     private Canvas canvas;
-    private RectTransform safeArea;
-    private Rect lastSafeArea;
-    private Vector2Int lastScreenSize;
     private GameObject cameraControls;
     private GameObject reportControls;
     private TextMeshProUGUI cameraStatus;
@@ -88,7 +85,6 @@ public sealed class InventoryReportCapture : MonoBehaviour
         cameraControls.SetActive(true);
         reportControls.SetActive(false);
         cameraFallback.Hide();
-        UpdateSafeArea();
         ShowCamera();
         UpdateReportButtons();
         return true;
@@ -97,7 +93,7 @@ public sealed class InventoryReportCapture : MonoBehaviour
     private void BindSceneObjects()
     {
         canvas = GetComponent<Canvas>();
-        safeArea = transform.Find("SafeArea") as RectTransform;
+        var safeArea = transform.Find("SafeArea");
         if (safeArea == null)
         {
             Debug.LogError("[Отчёт] В префабе InventoryReportCard нет объекта SafeArea.");
@@ -156,7 +152,6 @@ public sealed class InventoryReportCapture : MonoBehaviour
 
     private void Update()
     {
-        UpdateSafeArea();
         if (cameraControls != null && cameraControls.activeSelf && !takingPhoto)
             shutter.interactable = cameraFallback.CanCapture;
         PollDictationResults();
@@ -484,21 +479,6 @@ public sealed class InventoryReportCapture : MonoBehaviour
         }
         if (image != null) Destroy(image);
         if (Active == this) Active = null;
-    }
-
-    private void UpdateSafeArea()
-    {
-        // Пересчитываем безопасную область после смены ориентации или размера экрана.
-        var size = new Vector2Int(Screen.width, Screen.height);
-        var area = Screen.safeArea;
-        if (size == lastScreenSize && area == lastSafeArea) return;
-        if (size.x <= 0 || size.y <= 0) return;
-        lastScreenSize = size;
-        lastSafeArea = area;
-        safeArea.anchorMin = new Vector2(area.xMin / size.x, area.yMin / size.y);
-        safeArea.anchorMax = new Vector2(area.xMax / size.x, area.yMax / size.y);
-        safeArea.offsetMin = Vector2.zero;
-        safeArea.offsetMax = Vector2.zero;
     }
 
     /// <summary>Результат распознавания передаётся из потока Android в Update Unity.</summary>

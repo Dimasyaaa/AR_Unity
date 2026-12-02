@@ -6,23 +6,22 @@ public sealed class ARCardOverlay : MonoBehaviour
 {
     [SerializeField] private Canvas rootCanvas;
     [SerializeField] private Canvas scaleCanvas;
+    [SerializeField] private RectTransform cardSlot;
     [SerializeField] private Button decreaseButton;
     [SerializeField] private Button increaseButton;
 
     private Canvas cardCanvas;
     private RectTransform cardRect;
-    private Vector2 lastCanvasSize;
-    private Rect lastSafeArea;
 
     internal GameObject SourcePrefab { get; private set; }
 
-    private void OnEnable() => Canvas.willRenderCanvases += FitCard;
-    private void OnDisable() => Canvas.willRenderCanvases -= FitCard;
+    private void OnEnable() => Canvas.willRenderCanvases += MatchCardSlot;
+    private void OnDisable() => Canvas.willRenderCanvases -= MatchCardSlot;
 
     internal bool Bind(GameObject prefab, int stackOrder)
     {
         SourcePrefab = prefab;
-        GameObject card = Instantiate(prefab, transform, false);
+        GameObject card = Instantiate(prefab, cardSlot, false);
         card.name = prefab.name + " (Overlay)";
         card.transform.localPosition = Vector3.zero;
         card.transform.localRotation = Quaternion.identity;
@@ -54,13 +53,14 @@ public sealed class ARCardOverlay : MonoBehaviour
         cardRect = (RectTransform)cardCanvas.transform;
         cardRect.anchorMin = cardRect.anchorMax = new Vector2(.5f, .5f);
         cardRect.pivot = new Vector2(.5f, .5f);
+        cardRect.anchoredPosition3D = Vector3.zero;
         cardRect.localRotation = Quaternion.identity;
         cardRect.localScale = Vector3.one;
 
         decreaseButton.onClick.AddListener(() => SetScale(cardRect.localScale.x - .1f));
         increaseButton.onClick.AddListener(() => SetScale(cardRect.localScale.x + .1f));
         SetStackOrder(stackOrder);
-        FitCard();
+        MatchCardSlot();
         return true;
     }
 
@@ -78,20 +78,10 @@ public sealed class ARCardOverlay : MonoBehaviour
     private void SetScale(float scale) =>
         cardRect.localScale = Vector3.one * Mathf.Clamp(scale, .65f, 1f);
 
-    private void FitCard()
+    private void MatchCardSlot()
     {
-        if (cardRect == null || Screen.width <= 0 || Screen.height <= 0) return;
-        Vector2 size = ((RectTransform)transform).rect.size;
-        Rect safe = Screen.safeArea;
-        if (size.x <= 0 || size.y <= 0 || (size == lastCanvasSize && safe == lastSafeArea)) return;
-        lastCanvasSize = size;
-        lastSafeArea = safe;
-
-        // Сохраняем раскладку карточки при повороте, в том числе на экранах с вырезом.
-        Vector2 units = new Vector2(size.x / Screen.width, size.y / Screen.height);
-        Vector2 usable = Vector2.Scale(safe.size, units);
-        cardRect.sizeDelta = new Vector2(Mathf.Min(920f, usable.x * .92f), usable.y * .76f);
-        cardRect.anchoredPosition = Vector2.Scale(safe.center, units) - size * .5f -
-            new Vector2(0f, usable.y * .06f);
+        // У мирового префаба обычный Transform в корне, поэтому Canvas берёт размер у слота.
+        if (cardRect != null && cardRect.sizeDelta != cardSlot.rect.size)
+            cardRect.sizeDelta = cardSlot.rect.size;
     }
 }

@@ -9,14 +9,10 @@ using UnityEngine.UI;
 /// <summary>Показывает изображения содержимого коробки, загруженные из API или локальной базы.</summary>
 public class ImageCardController : MonoBehaviour
 {
-    [Header("Область изображения")]
-    [SerializeField] private float maxImageWidth = 500f;
-    [SerializeField] private float maxImageHeight = 640f;
-
     private readonly Dictionary<int, Texture2D> boxPhotos = new();
     private readonly HashSet<int> availablePages = new();
     private RawImage rawImage;
-    private RectTransform imageRect;
+    private AspectRatioFitter imageAspect;
     private TextMeshProUGUI titleText;
     private Button previousButton;
     private Button nextButton;
@@ -63,9 +59,9 @@ public class ImageCardController : MonoBehaviour
 
     private void BindUI(Transform panel)
     {
-        Transform sheet = panel.Find("Sheet");
+        Transform sheet = panel.Find("ImageBounds/Sheet");
         rawImage = sheet != null ? sheet.GetComponent<RawImage>() : null;
-        imageRect = sheet as RectTransform;
+        imageAspect = sheet != null ? sheet.GetComponent<AspectRatioFitter>() : null;
         titleText = panel.Find("Title")?.GetComponent<TextMeshProUGUI>();
 
         Transform row = panel.Find("Row");
@@ -189,13 +185,14 @@ public class ImageCardController : MonoBehaviour
 
     private void ShowBoxView(int pageNumber)
     {
-        if (rawImage == null || imageRect == null || !availablePages.Contains(pageNumber)) return;
+        if (rawImage == null || !availablePages.Contains(pageNumber)) return;
         selectedPage = pageNumber;
         UpdatePageButtons();
         boxPhotos.TryGetValue(pageNumber, out Texture2D texture);
         rawImage.color = texture != null ? Color.white : new Color(.20f, .23f, .29f, 1f);
         rawImage.texture = texture;
-        if (texture != null) FitImage(texture);
+        if (texture != null && imageAspect != null)
+            imageAspect.aspectRatio = (float)texture.width / texture.height;
 
         int[] pages = availablePages.OrderBy(page => page).ToArray();
         int ordinal = System.Array.IndexOf(pages, pageNumber) + 1;
@@ -229,16 +226,6 @@ public class ImageCardController : MonoBehaviour
         boxPhotos.Clear();
         availablePages.Clear();
         selectedPage = 0;
-    }
-
-    private void FitImage(Texture texture)
-    {
-        // Сохраняем пропорции изображения в пределах заранее подготовленной области префаба.
-        float aspect = (float)texture.width / texture.height;
-        float width = maxImageWidth;
-        float height = width / aspect;
-        if (height > maxImageHeight) { height = maxImageHeight; width = height * aspect; }
-        imageRect.sizeDelta = new Vector2(width, height);
     }
 
     private void OnDestroy()
