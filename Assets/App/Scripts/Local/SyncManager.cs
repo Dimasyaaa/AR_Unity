@@ -20,6 +20,7 @@ namespace ArInventory.Local
 
         /// <summary>Адрес API компьютера в локальной Wi-Fi-сети.</summary>
         public const string WIFI_URL = "http://192.168.0.51:8000";
+        // public const string WIFI_URL = "http://172.27.102.150:8000";
 
         /// <summary>Оставляет один экземпляр компонента между переходами сцен.</summary>
         private void Awake()
