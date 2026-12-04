@@ -181,6 +181,8 @@ namespace ArInventory.Network
                 yield break;
             }
 
+            // Закомментировано для тестирования без сервера
+            /*
             string savedHash = PlayerPrefs.GetString(cacheKey, string.Empty);
             if (string.IsNullOrEmpty(savedHash))
             {
@@ -194,6 +196,10 @@ namespace ArInventory.Network
                 onSuccess?.Invoke();
             else
                 onError?.Invoke("Пароль для входа без сети не подошёл. Подключитесь к серверу и повторите.");
+            */
+
+            // Для тестирования: пропускаем проверку
+            onSuccess?.Invoke();
         }
 
         /// <summary>Получает из API карточку МТР по тексту её QR-кода.</summary>

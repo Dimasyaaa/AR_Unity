@@ -1,16 +1,17 @@
 # AR Инвентаризация · КГМК
 
-> Мобильное AR-приложение: авторизация сотрудников, QR-сканирование коробок, интерактивные панели дополненной реальности, голосовое управление, офлайн-режим и синхронизация с сервером.
+> Мобильное AR-приложение для проведения инвентаризации материально-технических ресурсов (МТР) на предприятии. Сотрудник входит в систему по отделу, сканирует QR-код МТР, проверяет содержимое в дополненной реальности с голосовым управлением, работает офлайн и синхронизирует результаты с сервером.
 
 <p>
   <img src="https://img.shields.io/badge/Unity-C%23-000000?style=flat-square&logo=unity" alt="Unity" />
-  <img src="https://img.shields.io/badge/Android-Kotlin-3DDC84?style=flat-square&logo=android" alt="Android" />
+  <img src="https://img.shields.io/badge/Android-APK-3DDC84?style=flat-square&logo=android" alt="Android" />
   <img src="https://img.shields.io/badge/API-ASP.NET_Core-512BD4?style=flat-square&logo=dotnet" alt="ASP.NET Core" />
   <img src="https://img.shields.io/badge/DB-PostgreSQL_%2F_SQLite-336791?style=flat-square&logo=postgresql" alt="DB" />
   <img src="https://img.shields.io/badge/AR-ARCore-4285F4?style=flat-square" alt="ARCore" />
 </p>
 
 ## Содержание
+
 1. [О проекте](#1-о-проекте)
 2. [Ключевые возможности](#2-ключевые-возможности)
 3. [Экраны приложения](#3-экраны-приложения)
@@ -24,9 +25,9 @@
 
 ## 1. О проекте
 
-Приложение разработано для проведения инвентаризации коробок на предприятии. Сотрудник входит в систему, выбирает назначенную инвентаризацию, сканирует QR-код коробки и открывает в дополненной реальности нужные панели: фотографии содержимого коробки, чек-лист предметов, 3D-модели и калькулятор. После проверки он сохраняет фотографии сцены и отправляет отчёт администратору; голосовой комментарий можно добавить по желанию.
+Приложение разработано для проведения инвентаризации материально-технических ресурсов (МТР) на предприятии АО «Кольская ГМК». Администратор загружает инвентаризационную опись из Excel, система автоматически создаёт QR-коды для позиций с заполненными реквизитами (ЕНС/СКК и учётное количество) и формирует задание для отдела (склад или офисное помещение). Сотрудник выбирает назначение, сканирует QR-код МТР и открывает в дополненной реальности панели: фотографии содержимого, чек-лист предметов, 3D-модель и калькулятор. После проверки выполняется фотофиксация позиции и отчёт отправляется администратору; голосовой комментарий можно добавить для фиксации несоответствий в поле примечания.
 
-Приложение использует локальную базу SQLite для справочников и работы без сети. Сервер ASP.NET Core предоставляет API и административную веб-панель, а PostgreSQL хранит серверные данные и историю инвентаризаций.
+Приложение использует локальную базу SQLite для справочников и работы без сети. Сервер ASP.NET Core предоставляет REST API и административную веб-панель, а PostgreSQL хранит серверные данные, описи, историю инвентаризаций и журнал действий пользователя.
 
 ---
 
@@ -35,18 +36,19 @@
 | Модуль | Что умеет |
 |---|---|
 | Авторизация | Вход по отделу и паролю. После первого входа доступна проверка пароля без сети |
-| QR-сканирование | Считывает текстовый QR-код на Android; в Unity Editor позволяет эмулировать сканирование |
-| AR-сцена | Четыре панели: калькулятор, фотографии коробки, чек-лист и её 3D-модели |
-| Размещение карточек | Показ поверх экрана или размещение в AR на горизонтальной либо вертикальной поверхности; XR-перемещение, поворот и масштабирование |
+| Импорт описи | Загрузка Excel-файла с реквизитами МТР. Автоматическое создание QR-кодов в формате `ЕНС#количество`. Строки без реквизитов остаются на ручную настройку администратора |
+| QR-сканирование | Считывает текстовый QR-код на Android; в Unity Editor поддерживается эмуляция сканирования |
+| AR-сцена | Пять панелей: калькулятор, фото МТР, чек-лист, 3D-модель и фотофиксация позиции МТР |
+| Размещение карточек | Показ поверх экрана (оверлей) или размещение в AR на горизонтальной либо вертикальной поверхности; XR-перемещение, поворот и масштабирование |
 | Фиксация карточки | Кнопка «Закрепить» фиксирует панель на месте; повторное нажатие «Переместить» снова разрешает захват |
-| Чек-лист | Отметки «Есть» / «Нет», кнопки прокрутки вверх и вниз, голосовое управление основными действиями |
+| Чек-лист | Отметки «Есть» / «Нет» с фактическим количеством, кнопки прокрутки вверх и вниз, голосовое управление основными действиями |
 | Отчёт | Несколько фотографий текущей сцены; голосовой комментарий необязателен; просмотр вложений в административной панели |
 | Голосовое управление | Контекстные команды и подсказки на основных экранах и в AR-сцене |
 | Данные | Локальная SQLite-база и очередь; синхронизация действий и отчётов по Wi-Fi или USB |
-| Администрирование | Управление пользователями, QR-кодами, коробками и назначениями; просмотр инвентаризаций, вложений и журнала |
+| Администрирование | Управление пользователями, QR-кодами, МТР и назначениями; импорт описей из Excel; просмотр инвентаризаций, вложений и журнала; экспорт результатов в Excel с сохранением шаблона |
 | API | REST API, проверка состояния сервера и интерактивная Swagger-документация |
 
-QR-код содержит обычный текст. Его значение должно точно совпадать с активным кодом, сохранённым в базе и привязанным к коробке.
+QR-код содержит обычный текст. Для позиций с реквизитами он формируется как `ЕНС#количество`. Значение должно точно совпадать с активным кодом, сохранённым в базе и привязанным к карточке МТР.
 
 ---
 
@@ -57,11 +59,11 @@ QR-код содержит обычный текст. Его значение д
 <table>
   <tr>
     <td align="center">
-      <img src="docs/screenshots/01-login.png" width="300" alt="Вход в систему" /><br />
+      <img src="docs/screenshots/report_kursach/1-auth.png" width="300" alt="Вход в систему" /><br />
       <sub>Вход по отделу и паролю</sub>
     </td>
     <td align="center">
-      <img src="docs/screenshots/02-voice-help-login.png" width="300" alt="Голосовая подсказка при входе" /><br />
+      <img src="docs/screenshots/report_kursach/2-auth-help.png" width="300" alt="Голосовая подсказка при входе" /><br />
       <sub>Голосовая подсказка на экране входа</sub>
     </td>
   </tr>
@@ -72,52 +74,110 @@ QR-код содержит обычный текст. Его значение д
 <table>
   <tr>
     <td align="center">
-      <img src="docs/screenshots/03-main-menu.png" width="240" alt="Главное меню" /><br />
+      <img src="docs/screenshots/report_kursach/3-main.png" width="240" alt="Главное меню" /><br />
       <sub>Главное меню</sub>
     </td>
     <td align="center">
-      <img src="docs/screenshots/04-voice-help-main-menu.png" width="240" alt="Голосовая подсказка в меню" /><br />
+      <img src="docs/screenshots/report_kursach/4-main-help.png" width="240" alt="Голосовая подсказка в меню" /><br />
       <sub>Голосовая подсказка в меню</sub>
     </td>
     <td align="center">
-      <img src="docs/screenshots/05-instructions.png" width="240" alt="Инструкция" /><br />
-      <sub>Встроенная инструкция</sub>
+      <img src="docs/screenshots/report_kursach/5-instruction.png" width="240" alt="Инструкция" /><br />
+      <sub>Инструкция по использованию</sub>
     </td>
   </tr>
 </table>
 
-### AR-сцена и 3D-панели
+### Назначенные инвентаризации
 
 <table>
   <tr>
     <td align="center">
-      <img src="docs/screenshots/06-ar-scene.png" width="320" alt="AR-сцена" /><br />
-      <sub>AR-сцена с панелями</sub>
+      <img src="docs/screenshots/report_kursach/6-appointment.png" width="320" alt="Просмотр назначений" /><br />
+      <sub>Список назначенных инвентаризаций</sub>
     </td>
     <td align="center">
-      <img src="docs/screenshots/09-all-object.png" width="320" alt="Все объекты сцены" /><br />
-      <sub>Все объекты на сцене</sub>
+      <img src="docs/screenshots/report_kursach/7-appointment-help.png" width="320" alt="Голосовая подсказка" /><br />
+      <sub>Голосовая подсказка на экране назначений</sub>
+    </td>
+  </tr>
+</table>
+
+### Сканирование QR-кода МТР
+
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/report_kursach/8-scanQr.jpg" width="320" alt="Сканирование QR-кода" /><br />
+      <sub>Сцена сканирования QR-кода МТР</sub>
+    </td>
+  </tr>
+</table>
+
+### AR-сцена и панели
+
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/report_kursach/9-arScene.jpg" width="320" alt="AR-сцена" /><br />
+      <sub>AR-сцена с панелями</sub>
     </td>
   </tr>
   <tr>
-    <td align="center" colspan="2">
-      <img src="docs/screenshots/10-calculator.png" width="320" alt="Калькулятор" /><br />
-      <sub>3D-калькулятор для подсчёта</sub>
+    <td align="center">
+      <img src="docs/screenshots/report_kursach/14-calculator.jpg" width="320" alt="Калькулятор" /><br />
+      <sub>3D-калькулятор для подсчёта МТР</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/report_kursach/13-calculator.jpg" width="320" alt="Панель с позицией МТР" /><br />
+      <sub>3D-панель с позицией МТР</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/report_kursach/12-model-mtr.jpg" width="320" alt="Модель МТР" /><br />
+      <sub>3D-модель МТР</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/report_kursach/11-photo-mtr.jpg" width="320" alt="Фото МТР" /><br />
+      <sub>3D-панель с изображением МТР</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/report_kursach/10-review.jpg" width="320" alt="Отчёт" /><br />
+      <sub>Отчёт по одной позиции МТР</sub>
+    </td>
+  </tr>
+</table>
+
+### Завершение инвентаризации
+
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/report_kursach/15-itog.jpg" width="320" alt="Итог" /><br />
+      <sub>Отчёт о прохождении инвентаризации со статистикой</sub>
     </td>
   </tr>
 </table>
 
 ---
 
+
 ## 4. Архитектура
 
 ```mermaid
 flowchart TB
     subgraph Client[Клиент Unity на Android]
-        Login[LoginScene — вход]
-        Menu[StartScene — меню и QR]
+        Login[LoginScene — вход по отделу]
+        Menu[StartScene — меню, назначения и QR]
         AR[SampleScene — AR-сцена]
-        Cards[AR-карточки и отчёт]
+        Cards[5 AR-панелей и отчёт]
         Voice[Голосовые команды]
         SQLite[(Локальная SQLite)]
         Login --> Menu --> AR --> Cards
@@ -130,12 +190,22 @@ flowchart TB
     subgraph Backend[Сервер ASP.NET Core]
         API[REST API и Swagger]
         Admin[Веб-панель администратора]
+        Import[Импорт описи из Excel]
+        Export[Экспорт результатов в Excel]
+        Sync[Синхронизация инвентаризаций]
         API --- Admin
+        Admin --- Import
+        Admin --- Export
+        API --- Sync
     end
 
     PostgreSQL[(PostgreSQL)]
+    Templates[(Шаблон описи .xlsx)]
     SQLite <-->|Синхронизация| API
-    Cards <-->|Данные коробки и отчёт| API
+    Cards <-->|Данные МТР и отчёт| API
+    Import --> PostgreSQL
+    Export --> PostgreSQL
+    Export --> Templates
     API <--> PostgreSQL
 ```
 
@@ -168,10 +238,14 @@ flowchart TB
 | AR | ARCore для Android |
 | Клиент | C# |
 | Android-интеграция | Kotlin (QR-сканер) |
-| Сервер | ASP.NET Core Web API, Swagger |
-| Глобальная БД | PostgreSQL |
+| Сервер | ASP.NET Core Web API (Minimal APIs), Swagger |
+| Архитектура сервера | Clean Architecture: Endpoints / Services / Data / Contracts / Helpers |
+| Глобальная БД | PostgreSQL (+ pgcrypto для хешей паролей) |
 | Локальная БД | SQLite |
+| Excel | Собственный парсер XLSX на ZipArchive и LINQ to XML; заполнение шаблона без внешних библиотек |
+| Медиа | JPEG-валидация фото, PCM WAV 16 кГц для голосовых комментариев, Base64 в JSON |
 | Голос | Android SpeechRecognizer |
+| Админ-панель | HTML/CSS/JavaScript, модульная разбивка |
 | Целевая платформа | Android |
 
 ---
