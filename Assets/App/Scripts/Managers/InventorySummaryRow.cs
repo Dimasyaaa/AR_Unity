@@ -26,8 +26,8 @@ public sealed class InventorySummaryRow : MonoBehaviour
         statusText.text = row.status;
         statusText.color = row.status switch
         {
-            "Нет" => missingColor,
-            "Частично" => partialColor,
+            "Нехватка" => missingColor,
+            "Излишек" => partialColor,
             _ => presentColor
         };
     }

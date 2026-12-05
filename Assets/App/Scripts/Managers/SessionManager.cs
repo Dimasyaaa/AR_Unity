@@ -6,6 +6,7 @@ public static class SessionManager
     public static string DepartmentCode { get; private set; }
     public static string DepartmentName { get; private set; }
     public static bool IsLoggedIn => !string.IsNullOrEmpty(DepartmentCode);
+    public static bool IsOffline { get; internal set; }
 
     // В журнале и отчётах ноль означает работу без персонального пользователя.
     public static int UserId => IsLoggedIn ? 0 : -1;
@@ -31,6 +32,7 @@ public static class SessionManager
 
         DepartmentCode = null;
         DepartmentName = null;
+        IsOffline = false;
         GameDataManager.LastScannedQR = null;
     }
 }

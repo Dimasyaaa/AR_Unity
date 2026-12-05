@@ -81,6 +81,12 @@ public class MainMenuManager : MonoBehaviour
         assignmentRequestInProgress = true;
         SetBatchMessage("Проверяем назначение инвентаризации…");
         string departmentCode = SessionManager.DepartmentCode;
+        if (SessionManager.IsOffline)
+        {
+            UseCachedAssignment("Подключение к серверу недоступно.");
+            return;
+        }
+
         InventoryApiClient.GetAssignmentOverview(this, departmentCode,
             overview =>
             {
@@ -109,28 +115,31 @@ public class MainMenuManager : MonoBehaviour
                 }
                 BeginQrScanner();
             },
-            error =>
+            UseCachedAssignment);
+
+        void UseCachedAssignment(string error)
+        {
+            SessionManager.IsOffline = true;
+            assignmentRequestInProgress = false;
+            LocalInventoryBatch cached = database.GetActiveInventoryBatch(departmentCode);
+            if (cached?.client_batch_id == batchId && !string.IsNullOrWhiteSpace(cached.assigned_qr_codes))
             {
-                assignmentRequestInProgress = false;
-                LocalInventoryBatch cached = database.GetActiveInventoryBatch(departmentCode);
-                if (cached?.client_batch_id == batchId && !string.IsNullOrWhiteSpace(cached.assigned_qr_codes))
-                {
-                    Debug.LogWarning("[Menu] API недоступен, продолжаем по сохранённому назначению: " + error);
-                    BeginQrScanner();
-                    return;
-                }
+                Debug.LogWarning("[Menu] API недоступен, продолжаем по сохранённому назначению: " + error);
+                BeginQrScanner();
+                return;
+            }
 
-                LocalInventoryBatch latest = database.GetLatestInventoryBatch(departmentCode);
-                if (latest != null && latest.status == "completed")
-                {
-                    ShowBatchSummary();
-                    RefreshBatchProgress(showCompletedSummary: true);
-                    return;
-                }
+            LocalInventoryBatch latest = database.GetLatestInventoryBatch(departmentCode);
+            if (latest != null && latest.status == "completed")
+            {
+                ShowBatchSummary();
+                RefreshBatchProgress(showCompletedSummary: true);
+                return;
+            }
 
-                SetBatchMessage("Сервер недоступен. На устройстве нет сохранённой описи этого отдела.");
-                Debug.LogWarning("[Menu] Не удалось получить назначение: " + error);
-            });
+            SetBatchMessage("Сервер недоступен. На устройстве нет сохранённой описи этого отдела.");
+            Debug.LogWarning("[Menu] Не удалось получить назначение: " + error);
+        }
     }
 
     /// <summary>Открывает отдельный экран активной описи и истории отдела.</summary>

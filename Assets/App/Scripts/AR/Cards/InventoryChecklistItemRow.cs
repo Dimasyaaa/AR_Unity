@@ -66,7 +66,7 @@ public sealed class InventoryChecklistItemRow : MonoBehaviour
                 string.IsNullOrEmpty(status) ? string.Empty : actualQuantity.ToString());
 
         if (presentBackground != null)
-            presentBackground.color = status == "present"
+            presentBackground.color = status == "present" || status == "partial"
                 ? new Color(.12f, .85f, .32f)
                 : new Color(.05f, .52f, .28f);
 

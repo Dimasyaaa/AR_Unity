@@ -69,7 +69,9 @@ public class InventoryRunRepository
         await using var boxesCommand = new NpgsqlCommand(@"
             SELECT qr.id, qr.code, COALESCE(assigned.position_data->>'itemName', box.title, qr.object_name, qr.code),
                    EXISTS (SELECT 1 FROM inventory_runs run
-                           WHERE run.batch_id = @batchId AND run.qr_code_id = qr.id)
+                           WHERE run.batch_id = @batchId AND run.qr_code_id = qr.id),
+                   COALESCE(box.id, 0), COALESCE((assigned.position_data->>'itemId')::BIGINT, 0),
+                   COALESCE((assigned.position_data->>'accountingQuantity')::INT, 0)
             FROM inventory_batch_materials assigned
             JOIN qr_codes qr ON qr.id = assigned.qr_code_id
             LEFT JOIN materials box ON box.qr_code_id = qr.id
@@ -84,7 +86,10 @@ public class InventoryRunRepository
                 qrCodeId = boxesReader.GetInt64(0),
                 qrCode = boxesReader.GetString(1),
                 title = boxesReader.GetString(2),
-                completed = boxesReader.GetBoolean(3)
+                completed = boxesReader.GetBoolean(3),
+                boxId = boxesReader.GetInt64(4),
+                itemId = boxesReader.GetInt64(5),
+                expectedQuantity = boxesReader.GetInt32(6)
             });
         }
 
@@ -164,10 +169,17 @@ public class InventoryRunRepository
         await using var cmd = new NpgsqlCommand(@"
             SELECT r.id, r.completed_at,
                    COALESCE(u.full_name, ''), COALESCE(d.name, u.department, ''),
-                   c.title, q.code,
-                   COUNT(i.id) FILTER (WHERE i.status = 'present') AS present_count,
-                   COUNT(i.id) FILTER (WHERE i.status = 'partial') AS partial_count,
-                   COUNT(i.id) FILTER (WHERE i.status = 'missing') AS missing_count
+                   c.title, c.id,
+                   COUNT(i.id) FILTER (WHERE i.actual_quantity = i.expected_quantity_snapshot),
+                   COUNT(i.id) FILTER (WHERE i.actual_quantity < i.expected_quantity_snapshot),
+                   COUNT(i.id) FILTER (WHERE i.actual_quantity = 0),
+                   COUNT(i.id) FILTER (WHERE i.actual_quantity > i.expected_quantity_snapshot),
+                   COALESCE(r.scanned_qr, CASE WHEN RIGHT(q.code, 2) = '#?' AND COUNT(i.id) = 1
+                       THEN LEFT(q.code, -1) || MAX(i.expected_quantity_snapshot)::TEXT END, q.code),
+                   COALESCE(SUM(i.actual_quantity - i.expected_quantity_snapshot)
+                       FILTER (WHERE i.actual_quantity < i.expected_quantity_snapshot), 0),
+                   COALESCE(SUM(i.actual_quantity - i.expected_quantity_snapshot)
+                       FILTER (WHERE i.actual_quantity > i.expected_quantity_snapshot), 0)
             FROM inventory_runs r
             LEFT JOIN inventory_batches b ON b.id = r.batch_id
             LEFT JOIN departments d ON d.code = b.department_code
@@ -175,7 +187,7 @@ public class InventoryRunRepository
             JOIN materials c ON c.id = r.material_id
             JOIN qr_codes q ON q.id = r.qr_code_id
             LEFT JOIN inventory_run_items i ON i.inventory_run_id = r.id
-            GROUP BY r.id, u.full_name, u.department, d.name, c.title, q.code
+            GROUP BY r.id, u.full_name, u.department, d.name, c.id, c.title, q.code
             ORDER BY r.completed_at DESC
             LIMIT @limit", conn);
         cmd.Parameters.AddWithValue("limit", Math.Clamp(limit, 1, 500));
@@ -191,10 +203,15 @@ public class InventoryRunRepository
                 userFullName = reader.GetString(2),
                 userDepartment = reader.GetString(3),
                 boxTitle = reader.GetString(4),
-                qrCode = reader.GetString(5),
+                materialId = reader.GetInt64(5),
+                qrCode = reader.GetString(10),
                 presentCount = reader.GetInt64(6),
-                partialCount = reader.GetInt64(7),
-                missingCount = reader.GetInt64(8)
+                partialCount = reader.GetInt64(7) - reader.GetInt64(8),
+                shortageCount = reader.GetInt64(7),
+                surplusCount = reader.GetInt64(9),
+                missingCount = reader.GetInt64(8),
+                shortageQuantity = reader.GetInt64(11),
+                surplusQuantity = reader.GetInt64(12)
             });
         }
         return runs;
@@ -217,7 +234,7 @@ public class InventoryRunRepository
         await using var mainCmd = new NpgsqlCommand(@"
             SELECT r.id, r.client_run_id, r.started_at, r.completed_at,
                    COALESCE(r.legacy_user_id, 0), COALESCE(u.full_name, ''),
-                   COALESCE(d.name, u.department, ''), c.title, q.code, r.report_note,
+                   COALESCE(d.name, u.department, ''), c.title, COALESCE(r.scanned_qr, q.code), r.report_note,
                    EXISTS (
                        SELECT 1 FROM inventory_run_attachments a
                        WHERE a.inventory_run_id = r.id AND a.attachment_type = 'photo'
@@ -264,6 +281,7 @@ public class InventoryRunRepository
 
         // 3. Предметы чек-листа
         var items = new List<object>();
+        int expectedQuantity = 0;
         await using var itemsCmd = new NpgsqlCommand(@"
             SELECT runItem.item_name_snapshot, runItem.status, COALESCE(runItem.comment, ''),
                    runItem.expected_quantity_snapshot, runItem.actual_quantity
@@ -275,14 +293,19 @@ public class InventoryRunRepository
         await using var itemsReader = await itemsCmd.ExecuteReaderAsync();
         while (await itemsReader.ReadAsync())
         {
+            expectedQuantity = itemsReader.GetInt32(3);
+            int actualQuantity = itemsReader.GetInt32(4);
             items.Add(new {
                 itemName = itemsReader.GetString(0),
-                status = itemsReader.GetString(1),
+                status = actualQuantity < expectedQuantity ? "shortage" : actualQuantity > expectedQuantity ? "surplus" : "present",
                 comment = itemsReader.GetString(2),
-                expectedQuantity = itemsReader.GetInt32(3),
-                actualQuantity = itemsReader.GetInt32(4)
+                expectedQuantity,
+                actualQuantity
             });
         }
+
+        if (ArInventory.Local.InventoryQr.NeedsScannedQuantity(qrCode) && items.Count == 1)
+            qrCode = qrCode[..^1] + expectedQuantity;
 
         return new {
             id, clientRunId, startedAt, completedAt, userId, userFullName,
@@ -416,12 +439,12 @@ public class InventoryRunRepository
 
     public async Task<long> CreateRunAsync(NpgsqlConnection conn, NpgsqlTransaction tran,
         Guid clientRunId, long boxId, int userId, long qrCodeId, DateTime startedAt, DateTime completedAt,
-        long? batchId, string? reportNote)
+        long? batchId, string? reportNote, string scannedQr)
     {
         await using var cmd = new NpgsqlCommand(@"
             INSERT INTO inventory_runs
-                (client_run_id, material_id, legacy_user_id, qr_code_id, started_at, completed_at, batch_id, report_note)
-            VALUES (@clientRunId, @boxId, NULLIF(@userId, 0), @qrCodeId, @startedAt, @completedAt, @batchId, @reportNote)
+                (client_run_id, material_id, legacy_user_id, qr_code_id, started_at, completed_at, batch_id, report_note, scanned_qr)
+            VALUES (@clientRunId, @boxId, NULLIF(@userId, 0), @qrCodeId, @startedAt, @completedAt, @batchId, @reportNote, @scannedQr)
             ON CONFLICT (client_run_id) DO NOTHING
             RETURNING id", conn, tran);
         
@@ -433,6 +456,7 @@ public class InventoryRunRepository
         cmd.Parameters.AddWithValue("completedAt", completedAt);
         cmd.Parameters.AddWithValue("batchId", batchId is null ? DBNull.Value : batchId.Value);
         cmd.Parameters.AddWithValue("reportNote", string.IsNullOrWhiteSpace(reportNote) ? DBNull.Value : reportNote.Trim());
+        cmd.Parameters.AddWithValue("scannedQr", scannedQr);
 
         var result = await cmd.ExecuteScalarAsync();
         return result is long id ? id : -1; // -1 означает дубликат (DO NOTHING)
@@ -499,7 +523,8 @@ public class InventoryRunRepository
     {
         await using var conn = await _dataSource.OpenConnectionAsync();
         await using var cmd = new NpgsqlCommand(@"
-            SELECT box.title, qr.code,
+            SELECT box.title, COALESCE(run.scanned_qr, CASE WHEN RIGHT(qr.code, 2) = '#?'
+                       THEN LEFT(qr.code, -1) || result.expected_quantity_snapshot::TEXT END, qr.code),
                    COALESCE(result.structural_division_snapshot, ''),
                    COALESCE(result.warehouse_snapshot, ''),
                    result.item_name_snapshot,
@@ -508,7 +533,10 @@ public class InventoryRunRepository
                    COALESCE(result.mol_snapshot, ''),
                    COALESCE(result.storage_location_snapshot, ''),
                    COALESCE(result.unit_snapshot, ''),
-                   result.expected_quantity_snapshot, result.actual_quantity, result.status,
+                   result.expected_quantity_snapshot, result.actual_quantity,
+                   CASE WHEN result.actual_quantity < result.expected_quantity_snapshot THEN 'shortage'
+                        WHEN result.actual_quantity > result.expected_quantity_snapshot THEN 'surplus'
+                        ELSE 'present' END,
                    COALESCE(NULLIF(BTRIM(result.comment), ''), NULLIF(BTRIM(run.report_note), ''), ''),
                    COALESCE(userRow.full_name, ''),
                    COALESCE(d.name, userRow.department, ''),

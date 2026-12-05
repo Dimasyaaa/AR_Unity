@@ -29,6 +29,7 @@ public sealed class InventoryChecklistController : MonoBehaviour
     [SerializeField] private ScrollRect checklistScroll;
 
     private LocalCabinetProfile localBox;
+    private InventoryAssignedBox localAssignment;
     private InventoryBoxResponse serverBox;
     private string qrCode;
     private DateTime startedAtUtc;
@@ -51,6 +52,7 @@ public sealed class InventoryChecklistController : MonoBehaviour
         localBox = LocalDatabase.Instance != null
             ? LocalDatabase.Instance.FindCabinetByQr(qrCode)
             : null;
+        localAssignment = LocalDatabase.Instance?.FindAssignedBox(SessionManager.DepartmentCode, qrCode);
 
         if (!HasRequiredUi())
             return;
@@ -58,7 +60,11 @@ public sealed class InventoryChecklistController : MonoBehaviour
         // Строка-шаблон хранится в префабе, но показывается только после копирования.
         itemRowTemplate.gameObject.SetActive(false);
 
-        if (!string.IsNullOrWhiteSpace(qrCode))
+        if (SessionManager.IsOffline)
+        {
+            OnApiLoadFailed("Сервер недоступен.");
+        }
+        else if (!string.IsNullOrWhiteSpace(qrCode))
         {
             SetMessage("Загружаем данные позиции МТР…");
             InventoryApiClient.GetBox(this, qrCode, OnBoxReceived, OnApiLoadFailed);
@@ -103,6 +109,12 @@ public sealed class InventoryChecklistController : MonoBehaviour
         var items = response.items ?? Array.Empty<InventoryBoxItem>();
         ClearRows();
 
+        if (items.Any(item => item.expectedQuantity <= 0))
+        {
+            SetMessage("Отсканируйте этикетку с учётным количеством.");
+            return;
+        }
+
         foreach (var item in items)
         {
             statuses[item.id] = string.Empty;
@@ -123,6 +135,29 @@ public sealed class InventoryChecklistController : MonoBehaviour
     // Если сеть недоступна, пытаемся продолжить с локальной копией чек-листа.
     private void OnApiLoadFailed(string error)
     {
+        if (localAssignment != null)
+        {
+            int expected = localAssignment.expectedQuantity;
+            if (InventoryQr.NeedsScannedQuantity(localAssignment.qrCode) &&
+                InventoryQr.TryParse(qrCode, out _, out int quantity))
+                expected = quantity;
+            if (expected <= 0)
+            {
+                SetMessage("Отсканируйте этикетку с учётным количеством.");
+                return;
+            }
+
+            ClearRows();
+            long itemId = localAssignment.itemId;
+            statuses[itemId] = string.Empty;
+            itemNames[itemId] = localAssignment.title;
+            expectedQuantities[itemId] = expected;
+            actualQuantities[itemId] = 0;
+            AddItem(itemId, localAssignment.title, expected);
+            SetMessage("Офлайн-режим · данные позиции из сохранённой описи");
+            return;
+        }
+
         var fallbackItems = localBox != null && LocalDatabase.Instance != null
             ? LocalDatabase.Instance.GetCabinetChecklist(localBox.id)
             : new List<LocalCabinetChecklistItem>();
@@ -135,11 +170,21 @@ public sealed class InventoryChecklistController : MonoBehaviour
         }
 
         ClearRows();
+        var database = LocalDatabase.Instance;
+        var batch = database?.GetActiveInventoryBatch(SessionManager.DepartmentCode);
+        bool quantityFromQr = InventoryQr.NeedsScannedQuantity(database?.ResolveAssignedQr(batch?.client_batch_id, qrCode));
+        int scannedQuantity = 0;
+        if (quantityFromQr && !InventoryQr.TryParse(qrCode, out _, out scannedQuantity))
+        {
+            SetMessage("Отсканируйте этикетку с учётным количеством.");
+            return;
+        }
+
         foreach (var item in fallbackItems)
         {
             statuses[item.id] = string.Empty;
             itemNames[item.id] = item.item_name;
-            expectedQuantities[item.id] = Mathf.Max(1, item.expected_quantity);
+            expectedQuantities[item.id] = quantityFromQr ? scannedQuantity : Mathf.Max(1, item.expected_quantity);
             actualQuantities[item.id] = 0;
             AddItem(item.id, item.item_name, expectedQuantities[item.id]);
         }
@@ -245,7 +290,7 @@ public sealed class InventoryChecklistController : MonoBehaviour
             SetActualQuantity(id, quantity);
         else
             SetStatus(id, command == "есть" || command == "имеется" ? "present" : "missing");
-        feedback = $"{itemNames[id]}: {actualQuantities[id]} · {(statuses[id] == "missing" ? "нет" : "есть")}";
+        feedback = FormatQuantityFeedback(id);
         SetMessage(feedback);
         return true;
     }
@@ -257,10 +302,8 @@ public sealed class InventoryChecklistController : MonoBehaviour
         if (completed || saving || !statuses.ContainsKey(id))
             return;
 
-        actualQuantities[id] = value == "present" ? expectedQuantities[id] : 0;
-        statuses[id] = value;
-        if (itemRows.TryGetValue(id, out InventoryChecklistItemRow row))
-            row.ShowStatus(value, actualQuantities[id], expectedQuantities[id]);
+        SetActualQuantity(id, value == "missing" ? 0
+            : actualQuantities[id] > 0 ? actualQuantities[id] : expectedQuantities[id]);
     }
 
     // Количество уточняет отметку наличия: любое значение выше нуля означает «Есть».
@@ -272,11 +315,21 @@ public sealed class InventoryChecklistController : MonoBehaviour
         int actual = Mathf.Clamp(quantity, 0, 100000);
         actualQuantities[id] = actual;
         int expected = expectedQuantities[id];
-        string status = actual == 0 ? "missing" : "present";
+        string status = actual == 0 ? "missing" : actual < expected ? "partial" : "present";
         statuses[id] = status;
 
         if (itemRows.TryGetValue(id, out InventoryChecklistItemRow row))
             row.ShowStatus(status, actual, expected);
+        SetMessage(FormatQuantityFeedback(id));
+    }
+
+    private string FormatQuantityFeedback(long id)
+    {
+        int expected = expectedQuantities[id], actual = actualQuantities[id];
+        int difference = actual - expected;
+        if (difference < 0) return $"Учёт: {expected} · факт: {actual} · нехватка {-difference}";
+        if (difference > 0) return $"Учёт: {expected} · факт: {actual} · излишек {difference}";
+        return $"Учёт: {expected} · факт: {actual}";
     }
 
     private void OpenReport()
@@ -310,7 +363,7 @@ public sealed class InventoryChecklistController : MonoBehaviour
             return;
         }
 
-        if (serverBox == null && localBox == null)
+        if (serverBox == null && localBox == null && localAssignment == null)
         {
             onDone(false, "Не удалось определить позицию МТР для отчёта. Загрузите её данные и повторите.");
             return;
@@ -333,7 +386,7 @@ public sealed class InventoryChecklistController : MonoBehaviour
             expectedBoxCount = batch.expected_box_count,
             departmentCode = batch.department_code,
             userId = SessionManager.UserId,
-            qrCode = serverBox?.qrCode ?? qrCode,
+            qrCode = InventoryQr.TryParse(qrCode, out _, out _) ? qrCode : serverBox?.qrCode ?? qrCode,
             startedAt = startedAtUtc.ToUniversalTime().ToString("o"),
             completedAt = DateTime.UtcNow.ToString("o"),
             items = statuses.Select(pair => new InventoryRunItemSyncDto
@@ -341,7 +394,7 @@ public sealed class InventoryChecklistController : MonoBehaviour
                 itemId = pair.Key,
                 status = pair.Value,
                 actualQuantity = actualQuantities[pair.Key],
-                comment = ""
+                comment = statuses.Count == 1 ? reportNote?.Trim() : null
             }).ToList(),
             photoBase64 = Convert.ToBase64String(photos[0]),
             photosBase64 = photos.ConvertAll(Convert.ToBase64String).ToArray(),
@@ -350,10 +403,10 @@ public sealed class InventoryChecklistController : MonoBehaviour
 
         try
         {
-            long cabinetId = serverBox?.boxId ?? localBox.id;
-            long qrCodeId = serverBox?.qrCodeId ?? localBox.qr_code_id;
-            string boxTitle = serverBox?.title ?? localBox.title ?? qrCode;
-            database.SaveInventoryRun(payload, cabinetId, qrCodeId, boxTitle, itemNames);
+            long cabinetId = serverBox?.boxId ?? localAssignment?.boxId ?? localBox.id;
+            long qrCodeId = serverBox?.qrCodeId ?? localAssignment?.qrCodeId ?? localBox.qr_code_id;
+            string boxTitle = serverBox?.title ?? localAssignment?.title ?? localBox?.title ?? qrCode;
+            database.SaveInventoryRun(payload, cabinetId, qrCodeId, boxTitle, itemNames, expectedQuantities);
         }
         catch (Exception error)
         {
@@ -363,8 +416,16 @@ public sealed class InventoryChecklistController : MonoBehaviour
         }
 
         completed = true;
-        saving = true;
         finishButton.interactable = false;
+        const string savedOffline = "Отчёт и вложения сохранены на устройстве. Отправьте их через «Синхронизировать» в главном меню.";
+        if (SessionManager.IsOffline)
+        {
+            SetMessage(savedOffline);
+            onDone(true, savedOffline);
+            return;
+        }
+
+        saving = true;
         SetMessage("Отправляем отчёт на сервер…");
         onProgress(string.IsNullOrWhiteSpace(reportNote)
             ? "Отправляем отчёт с фотографиями…"
@@ -392,9 +453,8 @@ public sealed class InventoryChecklistController : MonoBehaviour
             error =>
             {
                 saving = false;
-                const string messageText = "Отчёт и вложения сохранены на устройстве. Отправьте их через «Синхронизировать» в главном меню.";
-                SetMessage(messageText);
-                onDone(true, messageText);
+                SetMessage(savedOffline);
+                onDone(true, savedOffline);
                 Debug.LogWarning("[Инвентаризация] Не удалось отправить проверку: " + error);
             });
     }

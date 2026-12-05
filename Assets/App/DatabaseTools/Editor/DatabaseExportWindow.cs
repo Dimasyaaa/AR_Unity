@@ -382,6 +382,8 @@ public class DatabaseExportWindow : EditorWindow
         string assignmentTable = ResolveRelation(postgres, "inventory_batch_materials", "inventory_batch_boxes");
         string titleColumn = ColumnExists(postgres, "inventory_batches", "inventory_title")
             ? "batch.inventory_title" : "NULL::TEXT";
+        string passwordColumn = ColumnExists(postgres, "departments", "password_hash")
+            ? "(SELECT password_hash FROM departments WHERE code = batch.department_code)" : "NULL::TEXT";
         using var command = new NpgsqlCommand($@"
             SELECT batch.client_batch_id, COUNT(assigned.qr_code_id)::INTEGER,
                    batch.started_at, STRING_AGG(qr.code, '|' ORDER BY assigned.sort_order, qr.code),
@@ -389,7 +391,7 @@ public class DatabaseExportWindow : EditorWindow
                    (SELECT STRING_AGG(DISTINCT completed.code, '|')
                     FROM inventory_runs run
                     JOIN qr_codes completed ON completed.id = run.qr_code_id
-                    WHERE run.batch_id = batch.id)
+                    WHERE run.batch_id = batch.id), {passwordColumn}
             FROM inventory_batches batch
             JOIN {assignmentTable} assigned ON assigned.inventory_batch_id = batch.id
             JOIN qr_codes qr ON qr.id = assigned.qr_code_id
@@ -402,13 +404,14 @@ public class DatabaseExportWindow : EditorWindow
             sqlite.Execute(@"
                 INSERT INTO local_inventory_batches
                     (client_batch_id, user_id, expected_box_count, assigned_qr_codes, started_at, status,
-                     department_code, title, server_completed_qr_codes)
-                VALUES (?, 0, ?, ?, ?, 'in_progress', ?, ?, ?)",
+                     department_code, title, server_completed_qr_codes, offline_password_hash)
+                VALUES (?, 0, ?, ?, ?, 'in_progress', ?, ?, ?, ?)",
                 reader.GetGuid(0).ToString("D"), reader.GetInt32(1),
                 reader.GetString(3), reader.GetDateTime(2).ToUniversalTime().ToString("o"),
                 reader.GetString(4),
                 reader.IsDBNull(5) ? null : reader.GetString(5),
-                reader.IsDBNull(6) ? null : reader.GetString(6));
+                reader.IsDBNull(6) ? null : reader.GetString(6),
+                reader.IsDBNull(7) ? null : reader.GetString(7));
         }
     }
 

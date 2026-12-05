@@ -1,3 +1,5 @@
+using ArInventory.Local;
+
 namespace Backend.Helpers;
 
 public static class QrHelper
@@ -40,6 +42,12 @@ public static class QrHelper
     {
         var trimmed = value.Trim();
         yield return trimmed;
+        if (InventoryQr.TryParse(trimmed, out var ens, out int quantity))
+        {
+            var shortCode = CreateInventoryPayload(ens, quantity);
+            if (!string.Equals(shortCode, trimmed, StringComparison.Ordinal)) yield return shortCode;
+            yield return InventoryQr.PendingCode(ens);
+        }
         if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)) yield break;
 
         var tail = Uri.UnescapeDataString(uri.AbsolutePath.TrimEnd('/').Split('/').LastOrDefault() ?? "");

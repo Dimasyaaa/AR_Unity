@@ -1,3 +1,4 @@
+using ArInventory.Local;
 using Backend.Contracts;
 using Backend.Data;
 using Backend.Helpers;
@@ -59,7 +60,8 @@ public static class QrAdminEndpoints
         endpoints.MapGet("/api/admin/qr/{id:long}/image", async (long id, QrRepository qrRepo) =>
         {
             string? code = await qrRepo.GetCodeByIdAsync(id);
-            if (code is null) return Results.NotFound(new { message = "Активный QR-код не найден." });
+            if (code is null || InventoryQr.NeedsScannedQuantity(code))
+                return Results.NotFound(new { message = "QR-этикетка для печати не найдена." });
 
             return Results.Bytes(CreateQrPng(code), "image/png");
         })

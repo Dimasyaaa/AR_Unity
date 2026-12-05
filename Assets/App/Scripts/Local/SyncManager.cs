@@ -52,6 +52,7 @@ namespace ArInventory.Local
         /// <summary>Пробует отправить сохранённые события, не задерживая смену сцены.</summary>
         internal void RequestJournalSync()
         {
+            if (SessionManager.IsOffline) return;
             journalSyncRequested = true;
             if (journalSyncRoutine == null)
                 journalSyncRoutine = StartCoroutine(FlushRequestedJournal());
@@ -167,12 +168,6 @@ namespace ArInventory.Local
             { onDone?.Invoke("База не готова"); yield break; }
 
             baseUrl = string.IsNullOrWhiteSpace(baseUrl) ? InventoryApiDefaultUrl() : baseUrl.Trim().TrimEnd('/');
-            if (Application.platform == RuntimePlatform.Android &&
-                Uri.TryCreate(baseUrl, UriKind.Absolute, out var selectedUri) && selectedUri.IsLoopback)
-            {
-                Debug.LogWarning($"[Sync] USB-адрес {baseUrl} указывает на телефон. Для синхронизации использую Wi-Fi: {WIFI_URL}");
-                baseUrl = WIFI_URL;
-            }
             Debug.Log($"[Sync] Синхронизация через {baseUrl}");
 
             string sessionSummary = string.Empty;

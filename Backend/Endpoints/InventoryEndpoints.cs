@@ -1,6 +1,7 @@
 using Backend.Data;
 using Backend.Helpers;
 using Backend.Services;
+using ArInventory.Local;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -28,7 +29,9 @@ public static class InventoryEndpoints
                 return Results.NotFound(new { success = false, message = "Коробка с таким QR-кодом не найдена." });
 
             var (boxId, qrCodeId, title, normalizedCode, hasPhoto, contentType) = box.Value;
-            var items = await boxes.GetChecklistItemsAsync(boxId, clientBatchId);
+            int? scannedQuantity = InventoryQr.NeedsScannedQuantity(normalizedCode) &&
+                InventoryQr.TryParse(qrCode, out _, out int quantity) ? quantity : null;
+            var items = await boxes.GetChecklistItemsAsync(boxId, clientBatchId, scannedQuantity);
             var photos = await boxes.GetBoxPhotosAsync(boxId, normalizedCode);
             var modelAvailable = await boxes.HasBoxModelAsync(boxId);
 

@@ -124,7 +124,7 @@ function renderInventoryBoxes() {
   if (!tbody) return;
   const search = (document.getElementById('search-inventory').value || '').toLowerCase();
   const rows = inventoryBoxes.filter(item =>
-    String(item.qrCode || '').toLowerCase().includes(search) || String(item.title || '').toLowerCase().includes(search) || String(item.objectName || '').toLowerCase().includes(search)
+    String(item.displayQrCode || item.qrCode || '').toLowerCase().includes(search) || String(item.title || '').toLowerCase().includes(search) || String(item.objectName || '').toLowerCase().includes(search)
   );
   if (!rows.length) {
     tbody.innerHTML = '<tr><td colspan="6" class="empty">Позиции не найдены. Сначала создайте QR-код во вкладке «QR-коды» или загрузите опись.</td></tr>';
@@ -132,7 +132,9 @@ function renderInventoryBoxes() {
   }
   tbody.innerHTML = rows.map(item => `
     <tr>
-      <td><code>${escapeHtml(item.qrCode)}</code><div class="hint">${escapeHtml(item.objectName)}</div></td>
+      <td>${inventoryQrNeedsScan(item.displayQrCode || item.qrCode)
+        ? `<code>${escapeHtml(item.qrCode.slice(0, -2))}</code><div class="hint">Этикетка МТР</div>`
+        : `<code>${escapeHtml(item.displayQrCode || item.qrCode)}</code><div class="hint">${escapeHtml(item.objectName)}</div>`}</td>
       <td>${item.boxId ? escapeHtml(item.title) : '<span class="badge badge-warning">Не настроена</span>'}</td>
       <td>${item.photoAvailable ? '<span class="badge badge-success">Добавлено</span>' : '<span class="badge badge-warning">Нет фото</span>'}</td>
       <td>${item.modelAvailable ? '<span class="badge badge-success">GLB добавлена</span>' : '<span class="badge badge-warning">Примитивы</span>'}</td>
@@ -190,7 +192,10 @@ async function openInventoryBox(qrCodeId) {
     await loadInventoryFormOptions();
     inventoryCurrent = data;
     document.getElementById('inventory-qr-id').value = qrCodeId;
-    document.getElementById('inventory-qr-code').value = data.qrCode;
+    const displayedCode = inventoryBoxes.find(item => Number(item.qrCodeId) === Number(qrCodeId))?.displayQrCode || data.qrCode;
+    document.getElementById('inventory-qr-code').value = inventoryQrNeedsScan(displayedCode)
+      ? `${displayedCode.slice(0, -2)} · ожидает сканирования`
+      : displayedCode;
     document.getElementById('inventory-title').value = data.title;
     renderInventoryItemRows(data.items || []);
     photosMarkedForRemoval.clear();

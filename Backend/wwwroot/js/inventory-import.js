@@ -198,7 +198,7 @@ function renderInventoryImportRows() {
     const quantity = row.accountingQuantity;
     const hasQuantity = Number.isInteger(quantity) && quantity > 0 && quantity <= 100000;
     const hasEns = String(row.ensCode || '').trim().length > 0;
-    const qrPayload = hasEns && hasQuantity ? `${row.ensCode}#${quantity}` : 'Нужны ЕНС и количество';
+    const qrPayload = hasQuantity ? `${row.ensCode}#${quantity}` : 'Этикетка МТР';
     return `<tr data-import-row="${Number(row.sourceRowNumber)}">
       <td>${Number(row.sourceRowNumber)}</td>
       <td>${escapeHtml(row.structuralDivision)}</td>
@@ -209,39 +209,33 @@ function renderInventoryImportRows() {
       <td>${escapeHtml(row.mol)}</td>
       <td>${escapeHtml(row.storageLocation)}</td>
       <td>${escapeHtml(row.unit)}</td>
-      <td class="import-quantity-cell ${hasQuantity ? '' : 'is-invalid'}">${hasQuantity ? quantity : 'Не указано'}</td>
-      <td><code class="import-qr-value ${hasEns && hasQuantity ? '' : 'is-invalid'}">${escapeHtml(qrPayload)}</code></td>
+      <td class="import-quantity-cell ${quantity != null && !hasQuantity ? 'is-invalid' : ''}">${hasQuantity ? quantity : 'Из QR при сканировании'}</td>
+      <td><code class="import-qr-value ${hasEns ? '' : 'is-invalid'}">${hasEns ? escapeHtml(qrPayload) : 'Нужен ЕНС/СКК'}</code></td>
     </tr>`;
   }).join('');
 }
 
-// Не запускает опись, если по строке нельзя однозначно собрать содержимое QR.
+// Каждой строке описи должен соответствовать уникальный ЕНС/СКК.
 function updateInventoryImportValidation() {
   const status = document.getElementById('inventory-import-status');
 
-  const payloads = inventoryPreviewRows.map(row => {
-    const quantity = row.accountingQuantity;
-    return String(row.ensCode || '').trim() && Number.isInteger(quantity) && quantity > 0 && quantity <= 100000
-      ? `${String(row.ensCode).trim()}#${quantity}`
-      : null;
-  });
+  const codes = inventoryPreviewRows.map(row => String(row.ensCode || '').trim().toUpperCase());
   const counts = new Map();
-  payloads.filter(Boolean).forEach(payload => counts.set(payload, (counts.get(payload) || 0) + 1));
-  const duplicatePayloads = new Set([...counts].filter(([, count]) => count > 1).map(([payload]) => payload));
+  codes.filter(Boolean).forEach(code => counts.set(code, (counts.get(code) || 0) + 1));
 
   let invalidRows = 0;
   inventoryPreviewRows.forEach((row, index) => {
-    const payload = payloads[index];
-    const isDuplicate = payload && duplicatePayloads.has(payload);
+    const code = codes[index];
+    const quantity = row.accountingQuantity;
     const rowElement = document.querySelector(`[data-import-row="${Number(row.sourceRowNumber)}"]`);
     const qrElement = rowElement?.querySelector('.import-qr-value');
-    if (isDuplicate) {
+    if (counts.get(code) > 1) {
       invalidRows++;
       if (qrElement) {
-        qrElement.textContent = 'Повтор QR в описи';
+        qrElement.textContent = 'Повтор ЕНС/СКК в описи';
         qrElement.classList.add('is-invalid');
       }
-    } else if (!payload) {
+    } else if (!code || (quantity != null && (!Number.isInteger(quantity) || quantity < 1 || quantity > 100000))) {
       invalidRows++;
     }
   });
@@ -249,7 +243,7 @@ function updateInventoryImportValidation() {
   const isValid = inventoryPreviewRows.length > 0 && invalidRows === 0 &&
     isDepartmentAvailable(inventoryDepartmentCode) && !inventoryImportInProgress;
   if (invalidRows > 0 && status)
-    status.textContent = `Исправьте опись: обязательные данные отсутствуют или QR повторяется в ${invalidRows} строках.`;
+    status.textContent = `Исправьте ${invalidRows} строк описи. Проверьте ЕНС/СКК, повторы и указанные количества.`;
   else if (inventoryPreviewRows.length > 0 && !inventoryImportInProgress &&
     !isDepartmentAvailable(inventoryDepartmentCode) && status)
     status.textContent = 'Отдел недоступен. Выберите другой отдел или обновите страницу.';

@@ -1,4 +1,5 @@
 using Backend.Helpers;
+using ArInventory.Local;
 using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
@@ -32,11 +33,13 @@ public sealed class InventoryImportService
 
         List<InventoryOpisRow> rows = InventoryOpisExcelReader.Read(workbookBytes);
         ValidateRows(rows);
-        var payloads = rows.Select(row => QrHelper.CreateInventoryPayload(row.EnsCode, row.AccountingQuantity!.Value)).ToList();
-        string? duplicatePayload = payloads.GroupBy(value => value, StringComparer.Ordinal)
+        var payloads = rows.Select(row => row.AccountingQuantity is int quantity
+            ? QrHelper.CreateInventoryPayload(row.EnsCode, quantity)
+            : InventoryQr.PendingCode(row.EnsCode)).ToList();
+        string? duplicateEns = rows.Select(row => row.EnsCode.Trim()).GroupBy(value => value, StringComparer.OrdinalIgnoreCase)
             .FirstOrDefault(group => group.Count() > 1)?.Key;
-        if (duplicatePayload is not null)
-            throw new InvalidDataException($"В описи повторяется QR-содержимое «{duplicatePayload}». Каждая строка МТР должна иметь уникальный QR.");
+        if (duplicateEns is not null)
+            throw new InvalidDataException($"В описи повторяется код МТР «{duplicateEns}».");
 
         await using var connection = await _dataSource.OpenConnectionAsync();
         await using var transaction = await connection.BeginTransactionAsync();
@@ -237,7 +240,9 @@ public sealed class InventoryImportService
 
         command.Parameters.AddWithValue("boxId", boxId);
         command.Parameters.AddWithValue("name", row.ItemName);
-        command.Parameters.AddWithValue("quantity", row.AccountingQuantity!.Value);
+        // Справочник требует положительное значение. Для строки описи без количества
+        // фактическое учётное значение берётся из этикетки, а в position_data остаётся null.
+        command.Parameters.AddWithValue("quantity", row.AccountingQuantity ?? 1);
         AddTextParameter(command, "division", row.StructuralDivision);
         AddTextParameter(command, "warehouse", row.Warehouse);
         AddTextParameter(command, "ens", row.EnsCode);
@@ -275,7 +280,7 @@ public sealed class InventoryImportService
             if (string.IsNullOrWhiteSpace(row.EnsCode) || row.EnsCode.Length > 100 || row.EnsCode.Contains('#')
                 || row.EnsCode.Contains('\r') || row.EnsCode.Contains('\n'))
                 throw new InvalidDataException($"В строке {row.SourceRowNumber} некорректный ЕНС/СКК — он используется в QR.");
-            if (row.AccountingQuantity is null or < 1 or > 100000)
+            if (row.AccountingQuantity is < 1 or > 100000)
                 throw new InvalidDataException($"В строке {row.SourceRowNumber} укажите учётное количество от 1 до 100000.");
             if (new[] { row.StructuralDivision, row.Warehouse, row.AccountCode, row.Mol, row.StorageLocation, row.Unit }
                 .Any(value => value.Length > 200))

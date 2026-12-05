@@ -46,6 +46,12 @@ internal static class InventorySchema
                 ) THEN
                     ALTER TABLE public.inventory_batch_materials ADD COLUMN IF NOT EXISTS position_data JSONB;
                 END IF;
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_attribute WHERE attrelid = 'public.inventory_runs'::regclass
+                    AND attname = 'scanned_qr' AND NOT attisdropped
+                ) THEN
+                    ALTER TABLE public.inventory_runs ADD COLUMN IF NOT EXISTS scanned_qr TEXT;
+                END IF;
             END; $$;");
         await command.ExecuteNonQueryAsync();
     }

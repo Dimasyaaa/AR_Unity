@@ -15,6 +15,10 @@ function parseInventoryQrPayload(value) {
   return { ensCode: match[1].trim(), accountingQuantity };
 }
 
+function inventoryQrNeedsScan(code) {
+  return String(code || '').endsWith('#?');
+}
+
 // Загружает QR-коды с сервера, чтобы показать их реквизиты и действия.
 async function loadQr(refreshFilter = true) {
   const select = document.getElementById('qr-inventory-filter');
@@ -41,7 +45,7 @@ function renderQr() {
   if (!tbody) return;
 
   const filtered = qrData.filter(qr =>
-    String(qr.code || '').toLowerCase().includes(search) ||
+    String(qr.displayCode || qr.code || '').toLowerCase().includes(search) ||
     String(qr.objectName || '').toLowerCase().includes(search));
 
   if (filtered.length === 0) {
@@ -51,18 +55,19 @@ function renderQr() {
 
   tbody.innerHTML = filtered.map(qr => {
     const payload = parseInventoryQrPayload(qr.code);
+    const needsScan = inventoryQrNeedsScan(qr.code);
     return `
       <tr>
         <td>${qr.id}</td>
-        <td>${payload ? escapeHtml(payload.ensCode) : '<span class="badge badge-warning">Старый формат</span>'}</td>
-        <td>${payload ? payload.accountingQuantity : '—'}</td>
-        <td><code>${escapeHtml(qr.code)}</code></td>
+        <td>${escapeHtml(qr.ensCode || (needsScan ? qr.code.slice(0, -2) : payload?.ensCode || '—'))}</td>
+        <td>${qr.accountingQuantity ?? payload?.accountingQuantity ?? (needsScan ? 'Из QR при сканировании' : '—')}</td>
+        <td>${inventoryQrNeedsScan(qr.displayCode || qr.code) ? 'Ожидает сканирования' : `<code>${escapeHtml(qr.displayCode || qr.code)}</code>`}</td>
         <td>${qr.isActive ? '<span class="badge badge-success">Активен</span>' : '<span class="badge badge-warning">Отключен</span>'}</td>
         <td>${formatDate(qr.createdAt)}</td>
         <td>
           <div class="actions">
-          <button class="btn btn-secondary btn-sm" onclick="printQr(${qr.id})" ${qr.isActive ? '' : 'disabled title="Отключённый QR нельзя использовать"'}>Печать</button>
-            <button class="btn btn-secondary btn-sm" onclick="editQr(${qr.id})">Изменить</button>
+            ${needsScan ? '' : `<button class="btn btn-secondary btn-sm" onclick="printQr(${qr.id})" ${qr.isActive ? '' : 'disabled title="Отключённый QR нельзя использовать"'}>Печать</button>
+            <button class="btn btn-secondary btn-sm" onclick="editQr(${qr.id})">Изменить</button>`}
             <button class="btn btn-danger btn-sm" onclick="deleteQr(${qr.id})">Удалить</button>
           </div>
         </td>
@@ -238,6 +243,7 @@ function openQrPrintWindow({ imageUrl, identityText, quantityText, payload }) {
 function printQr(id) {
   const qr = qrData.find(item => Number(item.id) === Number(id));
   if (!qr) return toast('QR-код не найден в списке.', 'error');
+  if (inventoryQrNeedsScan(qr.code)) return toast('Для этой строки используется действующая этикетка МТР.', 'error');
 
   const parsedPayload = parseInventoryQrPayload(qr.code);
   openQrPrintWindow({

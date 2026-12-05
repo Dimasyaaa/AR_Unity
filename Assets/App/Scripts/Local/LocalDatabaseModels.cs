@@ -141,6 +141,8 @@ namespace ArInventory.Local
         public int expected_box_count { get; set; }
         // QR-коды из описи храним вместе с локальной партией для работы без сети.
         public string assigned_qr_codes { get; set; }
+        public string assignment_json { get; set; }
+        public string offline_password_hash { get; set; }
         public string started_at { get; set; }
         public string completed_at { get; set; }
         public string status { get; set; }

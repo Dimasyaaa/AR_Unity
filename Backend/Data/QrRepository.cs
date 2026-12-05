@@ -16,6 +16,19 @@ namespace Backend.Data;
 /// </summary>
 public class QrRepository
 {
+    internal const string LatestLabelJoin = """
+        LEFT JOIN LATERAL (
+            SELECT COALESCE(run.scanned_qr, CASE WHEN RIGHT(qr.code, 2) = '#?'
+                THEN LEFT(qr.code, -1) || result.expected_quantity_snapshot::TEXT END) AS code
+            FROM inventory_runs run
+            JOIN inventory_run_items result ON result.inventory_run_id = run.id
+            WHERE run.qr_code_id = qr.id AND (@batchId IS NULL OR run.batch_id = @batchId)
+              AND (run.scanned_qr IS NOT NULL OR RIGHT(qr.code, 2) = '#?')
+            ORDER BY run.completed_at DESC, run.id DESC, result.id
+            LIMIT 1
+        ) label ON TRUE
+        """;
+
     private readonly NpgsqlDataSource _dataSource;
     public QrRepository(NpgsqlDataSource dataSource) => _dataSource = dataSource;
 
@@ -25,12 +38,13 @@ public class QrRepository
     public async Task<List<object>> GetAllQrCodesAsync(long? batchId)
     {
         await using var conn = await _dataSource.OpenConnectionAsync();
-        await using var cmd = new NpgsqlCommand(@"
+        await using var cmd = new NpgsqlCommand($@"
             SELECT qr.id, qr.code, COALESCE(assigned.position_data->>'itemName', qr.object_name),
-                   qr.is_active, qr.created_at
+                   qr.is_active, qr.created_at, COALESCE(label.code, qr.code)
             FROM qr_codes qr
             LEFT JOIN inventory_batch_materials assigned ON assigned.inventory_batch_id = @batchId
                 AND assigned.qr_code_id = qr.id
+            {LatestLabelJoin}
             WHERE @batchId IS NULL OR assigned.qr_code_id IS NOT NULL
             ORDER BY assigned.sort_order NULLS LAST, qr.object_name, qr.id", conn);
         cmd.Parameters.Add("batchId", NpgsqlDbType.Bigint).Value = (object?)batchId ?? DBNull.Value;
@@ -40,11 +54,13 @@ public class QrRepository
         while (await reader.ReadAsync())
         {
             string code = reader.GetString(1);
-            bool isInventoryCode = QrHelper.TryParseInventoryPayload(code, out string ensCode, out int accountingQuantity);
+            string displayCode = reader.GetString(5);
+            bool isInventoryCode = ArInventory.Local.InventoryQr.TryParse(displayCode, out string ensCode, out int accountingQuantity);
             items.Add(new
             {
                 id = reader.GetInt64(0),
                 code,
+                displayCode,
                 ensCode = isInventoryCode ? ensCode : null,
                 accountingQuantity = isInventoryCode ? accountingQuantity : (int?)null,
                 isInventoryCode,

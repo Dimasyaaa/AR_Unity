@@ -31,6 +31,7 @@ public sealed class BoxRepository
             LEFT JOIN inventory_batch_materials assigned ON assigned.inventory_batch_id = batch.id
                 AND assigned.qr_code_id = qr.id
             WHERE qr.code = ANY(@codes) AND qr.is_active = TRUE AND box.is_active = TRUE
+            ORDER BY (assigned.qr_code_id IS NOT NULL) DESC, array_position(@codes, qr.code)
             LIMIT 1", connection);
 
         var codes = command.Parameters.AddWithValue("codes", Helpers.QrHelper.ExpandQr(qrCode).ToArray());
@@ -44,12 +45,13 @@ public sealed class BoxRepository
     }
 
     /// <summary>Возвращает активные строки перечня содержимого коробки.</summary>
-    public async Task<List<object>> GetChecklistItemsAsync(long boxId, Guid? clientBatchId = null)
+    public async Task<List<object>> GetChecklistItemsAsync(long boxId, Guid? clientBatchId = null, int? scannedQuantity = null)
     {
         await using var connection = await _dataSource.OpenConnectionAsync();
         await using var command = new NpgsqlCommand(@"
             SELECT item.id, COALESCE(position_data->>'itemName', item.name), COALESCE(item.description, ''),
-                   item.sort_order, COALESCE((position_data->>'accountingQuantity')::INT, item.expected_quantity),
+                   item.sort_order, CASE WHEN position_data IS NULL THEN item.expected_quantity
+                       ELSE COALESCE((position_data->>'accountingQuantity')::INT, @scannedQuantity, 0) END,
                    item.model_type,
                    COALESCE(position_data->>'structuralDivision', item.structural_division, ''),
                    COALESCE(position_data->>'warehouse', item.warehouse, ''),
@@ -69,6 +71,7 @@ public sealed class BoxRepository
             ORDER BY item.sort_order, item.id", connection);
         command.Parameters.AddWithValue("boxId", boxId);
         command.Parameters.Add("clientBatchId", NpgsqlDbType.Uuid).Value = (object?)clientBatchId ?? DBNull.Value;
+        command.Parameters.Add("scannedQuantity", NpgsqlDbType.Integer).Value = (object?)scannedQuantity ?? DBNull.Value;
 
         var items = new List<object>();
         await using var reader = await command.ExecuteReaderAsync();
@@ -131,6 +134,7 @@ public sealed class BoxRepository
             JOIN qr_codes qr ON qr.id = box.qr_code_id
             JOIN material_photos photo ON photo.material_id = box.id AND photo.page_number = @page
             WHERE qr.code = ANY(@codes) AND qr.is_active = TRUE AND box.is_active = TRUE
+            ORDER BY array_position(@codes, qr.code)
             LIMIT 1", connection);
 
         var codes = command.Parameters.AddWithValue("codes", Helpers.QrHelper.ExpandQr(qrCode).ToArray());
@@ -162,6 +166,7 @@ public sealed class BoxRepository
             JOIN qr_codes qr ON qr.id = box.qr_code_id
             WHERE qr.code = ANY(@codes) AND qr.is_active = TRUE AND box.is_active = TRUE
               AND box.model_data IS NOT NULL
+            ORDER BY array_position(@codes, qr.code)
             LIMIT 1", connection);
         var codes = command.Parameters.AddWithValue("codes", Helpers.QrHelper.ExpandQr(qrCode).ToArray());
         codes.NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text;
@@ -175,18 +180,19 @@ public sealed class BoxRepository
     public async Task<List<object>> GetAllBoxesAsync(long? batchId)
     {
         await using var connection = await _dataSource.OpenConnectionAsync();
-        await using var command = new NpgsqlCommand(@"
+        await using var command = new NpgsqlCommand($@"
             SELECT qr.id, qr.code, qr.object_name, box.id,
                    COALESCE(assigned.position_data->>'itemName', box.title), qr.is_active,
                    EXISTS (SELECT 1 FROM material_photos photo WHERE photo.material_id = box.id),
                    CASE WHEN assigned.position_data IS NOT NULL THEN 1 ELSE
                        (SELECT COUNT(*) FROM material_items item WHERE item.material_id = box.id AND item.is_active = TRUE)
                    END,
-                   box.model_data IS NOT NULL
+                   box.model_data IS NOT NULL, COALESCE(label.code, qr.code)
             FROM qr_codes qr
             LEFT JOIN materials box ON box.qr_code_id = qr.id
             LEFT JOIN inventory_batch_materials assigned ON assigned.inventory_batch_id = @batchId
                 AND assigned.qr_code_id = qr.id
+            {QrRepository.LatestLabelJoin}
             WHERE @batchId IS NULL OR assigned.qr_code_id IS NOT NULL
             ORDER BY assigned.sort_order NULLS LAST, qr.object_name, qr.id", connection);
         command.Parameters.Add("batchId", NpgsqlDbType.Bigint).Value = (object?)batchId ?? DBNull.Value;
@@ -199,6 +205,7 @@ public sealed class BoxRepository
             {
                 qrCodeId = reader.GetInt64(0),
                 qrCode = reader.GetString(1),
+                displayQrCode = reader.GetString(9),
                 objectName = reader.GetString(2),
                 boxId = reader.IsDBNull(3) ? (long?)null : reader.GetInt64(3),
                 title = reader.IsDBNull(4) ? reader.GetString(2) : reader.GetString(4),

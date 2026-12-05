@@ -58,11 +58,15 @@ public sealed class InventorySelectionController : MonoBehaviour
             yield break;
         }
 
-        InventoryApiClient.GetAssignmentOverview(this, SessionManager.DepartmentCode, ShowOverview, ShowOfflineData);
+        if (SessionManager.IsOffline)
+            ShowOfflineData("Подключение к серверу недоступно.");
+        else
+            InventoryApiClient.GetAssignmentOverview(this, SessionManager.DepartmentCode, ShowOverview, ShowOfflineData);
     }
 
     private void ShowOverview(InventoryAssignmentOverviewResponse overview)
     {
+        SessionManager.IsOffline = false;
         InventoryAssignmentResponse activeAssignment = overview.activeAssignment;
         LocalDatabase database = LocalDatabase.Instance;
         LocalInventoryBatch localBatch = database.SaveAssignedInventoryBatch(SessionManager.DepartmentCode, activeAssignment);
@@ -81,6 +85,7 @@ public sealed class InventorySelectionController : MonoBehaviour
 
     private void ShowOfflineData(string error)
     {
+        SessionManager.IsOffline = true;
         LocalDatabase database = LocalDatabase.Instance;
         List<LocalInventoryBatch> completedBatches = database != null && database.IsReady
             ? database.GetCompletedInventoryBatches(SessionManager.DepartmentCode, VisibleHistoryEntries)
@@ -105,7 +110,8 @@ public sealed class InventorySelectionController : MonoBehaviour
                 boxes = Array.ConvertAll(qrCodes, code => new InventoryAssignedBox
                 {
                     qrCode = code.Trim(),
-                    title = database.FindCabinetByQr(code.Trim())?.title
+                    title = database.FindAssignedBox(SessionManager.DepartmentCode, code.Trim())?.title
+                        ?? database.FindCabinetByQr(code.Trim())?.title
                 })
             };
             assignmentText.text = FormatAssignment(activeAssignment, database);
@@ -209,7 +215,10 @@ public sealed class InventorySelectionController : MonoBehaviour
             InventoryAssignedBox box = assignment.boxes[index];
             string title = string.IsNullOrWhiteSpace(box.title) ? box.qrCode : box.title;
             bool done = box.completed || completed.Contains(LocalDatabase.GetQrIdentity(box.qrCode));
-            text.AppendLine($"<color=#72B7F2><b>{index + 1}.</b></color> {Escape(title)}  <color=#AAB8CB>QR: {Escape(box.qrCode)}</color>{(done ? " · проверено" : "")}");
+            string label = InventoryQr.NeedsScannedQuantity(box.qrCode)
+                ? $"ТУС: {box.qrCode.Substring(0, box.qrCode.Length - 2)}"
+                : $"QR: {box.qrCode}";
+            text.AppendLine($"<color=#72B7F2><b>{index + 1}.</b></color> {Escape(title)}  <color=#AAB8CB>{Escape(label)}</color>{(done ? " · проверено" : "")}");
         }
         return text.ToString();
     }

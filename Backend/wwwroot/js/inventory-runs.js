@@ -84,7 +84,7 @@ function renderInventoryRuns() {
     <tr>
       <td>${formatDateTime(run.completedAt)}</td>
       <td><strong>${escapeHtml(run.boxTitle || '--')}</strong><div class="sub-cell"><code>${escapeHtml(run.qrCode || '--')}</code></div></td>
-      <td><span class="badge badge-success">Есть: ${Number(run.presentCount) || 0}</span> <span class="badge badge-warning">Частично: ${Number(run.partialCount) || 0}</span> <span class="badge badge-danger">Нет: ${Number(run.missingCount) || 0}</span></td>
+      <td>${renderRunDiscrepancies(run)}</td>
       <td><button class="btn btn-secondary btn-sm" onclick="showInventoryRun(${Number(run.id)})">Подробнее</button></td>
     </tr>`;
 
@@ -97,7 +97,7 @@ function renderInventoryRuns() {
   rows.forEach(run => {
     let key, title, subtitle = '';
     if (groupBy === 'date') { key = title = formatDate(run.completedAt); }
-    else { title = run.boxTitle || 'Материальная ценность не указана'; subtitle = run.qrCode || ''; key = `${title}\u0000${subtitle}`; }
+    else { title = run.boxTitle || 'Материальная ценность не указана'; subtitle = run.qrCode || ''; key = run.materialId ?? title; }
     if (!groups.has(key)) groups.set(key, { title, subtitle, runs: [] });
     groups.get(key).runs.push(run);
   });
@@ -109,6 +109,19 @@ function renderInventoryRuns() {
     </td></tr>
     ${group.runs.map(renderRunRow).join('')}
   `).join('');
+}
+
+// Показывает суммарное расхождение. Излишки и нехватка по разным позициям не взаимозачитываются.
+function renderRunDiscrepancies(run) {
+  const shortage = Number(run.shortageQuantity);
+  const surplus = Number(run.surplusQuantity);
+  const badges = [];
+  if (shortage < 0) badges.push(`<span class="badge badge-danger">Нехватка ${shortage}</span>`);
+  if (surplus > 0) badges.push(`<span class="badge badge-warning">Излишек +${surplus}</span>`);
+  if (badges.length) return badges.join(' ');
+  return Number(run.presentCount) > 0
+    ? '<span class="badge badge-success">По учёту</span>'
+    : '—';
 }
 
 // Возвращает корректную русскую форму слова «проверка» для счётчика.
@@ -127,20 +140,22 @@ async function showInventoryRun(id) {
 
     document.getElementById('inventory-run-title').textContent = run.boxTitle || 'Результат инвентаризации';
     document.getElementById('inventory-run-meta').innerHTML = `
-      <div><span>ЕНС / СКК и количество</span><strong><code>${escapeHtml(run.qrCode || '--')}</code></strong></div>
+      <div><span>QR</span><strong><code>${escapeHtml(run.qrCode || '--')}</code></strong></div>
       <div><span>Завершена</span><strong>${formatDateTime(run.completedAt)}</strong></div>`;
 
-    document.getElementById('inventory-run-items').innerHTML = (run.items || []).map((item, index) => {
+    const reportNote = String(run.reportNote || '').trim();
+    document.getElementById('inventory-run-items').innerHTML = (run.items || []).map((item, index, items) => {
       const actual = Number(item.actualQuantity) || 0, expected = Number(item.expectedQuantity) || 0;
-      const status = actual === 0 ? 'Нет' : actual < expected ? 'Частично' : 'Есть';
-      const badge = actual === 0 ? 'badge-danger' : actual < expected ? 'badge-warning' : 'badge-success';
-      return `<tr><td class="run-item-number">${index + 1}</td><td>${escapeHtml(item.itemName || '--')}</td><td>${actual} / ${expected}</td><td><span class="badge ${badge}">${status}</span></td><td>${escapeHtml(item.comment || '—')}</td></tr>`;
-    }).join('') || '<tr><td colspan="5" class="empty">В этой проверке нет пунктов.</td></tr>';
+      const difference = actual - expected;
+      const status = difference < 0 ? `Нехватка ${difference}` : difference > 0 ? `Излишек +${difference}` : 'По учёту';
+      const badge = difference < 0 ? 'badge-danger' : difference > 0 ? 'badge-warning' : 'badge-success';
+      const comment = String(item.comment || '').trim() || (items.length === 1 ? reportNote : '');
+      return `<tr><td class="run-item-number">${index + 1}</td><td>${escapeHtml(item.itemName || '--')}</td><td>${expected}</td><td>${actual}</td><td><span class="badge ${badge}">${status}</span></td><td>${escapeHtml(comment || '—').replace(/\r?\n/g, '<br>')}</td></tr>`;
+    }).join('') || '<tr><td colspan="6" class="empty">В этой проверке нет пунктов.</td></tr>';
 
     const media = document.getElementById('inventory-run-media');
     const mediaUrl = `${API}/api/admin/inventory/runs/${Number(run.id)}/media`;
     const photoUrls = run.photoUrls?.length ? run.photoUrls : (run.photoUrl ? [`${mediaUrl}/photo`] : []);
-    const reportNote = String(run.reportNote || '').trim();
 
     media.innerHTML = [
       reportNote ? `<section class="run-note"><strong>Примечание</strong><p>${escapeHtml(reportNote).replace(/\r?\n/g, '<br>')}</p></section>` : '',

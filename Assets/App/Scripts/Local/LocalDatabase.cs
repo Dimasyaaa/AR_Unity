@@ -236,6 +236,8 @@ namespace ArInventory.Local
                                 .Union(SplitQrCodes(assignment.server_completed_qr_codes), System.StringComparer.OrdinalIgnoreCase));
                         cached.expected_box_count = assignment.expected_box_count;
                         cached.assigned_qr_codes = assignment.assigned_qr_codes;
+                        if (!string.IsNullOrEmpty(assignment.offline_password_hash))
+                            cached.offline_password_hash = assignment.offline_password_hash;
                         cached.started_at = string.IsNullOrWhiteSpace(cached.started_at)
                             ? assignment.started_at
                             : cached.started_at;
@@ -263,15 +265,11 @@ namespace ArInventory.Local
         {
             SQLitePCL.Batteries_V2.Init();
 
-            if (!File.Exists(databasePath))
-            {
-                Debug.LogError("[DB] inventory.db still missing at " + databasePath);
-                return;
-            }
-
+            // Если справочник не вложен в APK, описи будут загружаться через API.
             db = new SQLiteConnection(databasePath);
-            IsReady = true;
 
+            db.CreateTable<LocalUser>();
+            db.CreateTable<LocalQrCode>();
             db.CreateTable<LocalInventorySession>();
             db.CreateTable<LocalCabinetProfile>();
             db.CreateTable<LocalCabinetPhoto>();
@@ -304,6 +302,7 @@ namespace ArInventory.Local
             long checklistCount = db.Table<LocalCabinetChecklistItem>().Count();
 
             Debug.Log($"[DB] Ready. Users: {usersCount}, QR: {qrCount}, cabinets: {cabinetCount}, checklist items: {checklistCount}");
+            IsReady = true;
             OnDatabaseReady?.Invoke();
         }
 
@@ -355,6 +354,7 @@ namespace ArInventory.Local
             // Число коробок берём из фактического списка QR-кодов администратора.
             batch.expected_box_count = normalizedCodes.Count;
             batch.assigned_qr_codes = string.Join("|", normalizedCodes);
+            batch.assignment_json = JsonUtility.ToJson(assignment);
             batch.server_completed_qr_codes = string.Join("|", assignment.boxes
                 .Where(box => box != null && box.completed && !string.IsNullOrWhiteSpace(box.qrCode))
                 .Select(box => GetQrIdentity(box.qrCode)));
@@ -408,17 +408,35 @@ namespace ArInventory.Local
 
         /// <summary>Проверяет, что отсканированная коробка входит в назначенный список QR-кодов.</summary>
         public bool IsQrAssignedToBatch(string clientBatchId, string scannedQrCode)
+            => !InventoryQr.NeedsScannedQuantity(scannedQrCode) && ResolveAssignedQr(clientBatchId, scannedQrCode) != null;
+
+        internal string ResolveAssignedQr(string clientBatchId, string scannedQrCode)
         {
             if (!IsReady || string.IsNullOrWhiteSpace(clientBatchId) || string.IsNullOrWhiteSpace(scannedQrCode))
-                return false;
-            var batch = db.Table<LocalInventoryBatch>().ToList()
-                .FirstOrDefault(item => item.client_batch_id == clientBatchId);
+                return null;
+            var batch = FindInventoryBatch(clientBatchId);
             if (batch == null || string.IsNullOrWhiteSpace(batch.assigned_qr_codes))
-                return false;
+                return null;
 
-            string identity = GetQrIdentity(scannedQrCode);
-            return batch.assigned_qr_codes.Split('|')
-                .Any(code => System.String.Equals(code, identity, System.StringComparison.OrdinalIgnoreCase));
+            var codes = batch.assigned_qr_codes.Split('|');
+            foreach (string candidate in ExpandQr(scannedQrCode))
+            {
+                string match = codes.FirstOrDefault(code => System.String.Equals(code, candidate, System.StringComparison.OrdinalIgnoreCase));
+                if (match != null) return match;
+            }
+            return null;
+        }
+
+        internal InventoryAssignedBox FindAssignedBox(string departmentCode, string scannedQrCode)
+        {
+            var batch = GetActiveInventoryBatch(departmentCode);
+            if (string.IsNullOrEmpty(batch?.assignment_json)) return null;
+            string code = ResolveAssignedQr(batch.client_batch_id, scannedQrCode);
+            if (code == null) return null;
+
+            var snapshot = JsonUtility.FromJson<InventoryAssignmentResponse>(batch.assignment_json);
+            return snapshot?.boxes?.FirstOrDefault(box => box != null && box.itemId > 0 && box.boxId > 0 &&
+                System.String.Equals(box.qrCode, code, System.StringComparison.OrdinalIgnoreCase));
         }
 
         /// <summary>Возвращает активную общую проверку сотрудника или начинает новую.</summary>
@@ -507,7 +525,7 @@ namespace ArInventory.Local
             completed.UnionWith(db.Table<LocalInventoryRun>()
                 .Where(run => run.client_batch_id == clientBatchId)
                 .ToList()
-                .Select(run => GetQrIdentity(run.qr_code))
+                .Select(run => ResolveAssignedQr(clientBatchId, run.qr_code) ?? GetQrIdentity(run.qr_code))
                 .Where(code => !string.IsNullOrWhiteSpace(code)));
             return completed;
         }
@@ -520,7 +538,7 @@ namespace ArInventory.Local
             if (!IsReady || string.IsNullOrWhiteSpace(clientBatchId) || string.IsNullOrWhiteSpace(qrCode))
                 return false;
 
-            return GetCompletedQrCodes(clientBatchId).Contains(GetQrIdentity(qrCode));
+            return GetCompletedQrCodes(clientBatchId).Contains(ResolveAssignedQr(clientBatchId, qrCode) ?? GetQrIdentity(qrCode));
         }
 
         /// <summary>Собирает сводные строки общей проверки из локально сохранённых отчётов.</summary>
@@ -541,8 +559,8 @@ namespace ArInventory.Local
             {
                 foreach (var item in allItems.Where(item => item.run_id == run.id).OrderBy(item => item.id))
                 {
-                    string status = item.actual_quantity <= 0 ? "Нет"
-                        : item.actual_quantity < item.expected_quantity ? "Частично" : "Есть";
+                    string status = item.actual_quantity < item.expected_quantity ? "Нехватка"
+                        : item.actual_quantity > item.expected_quantity ? "Излишек" : "По учёту";
                     result.Add(new LocalInventoryBatchSummaryRow
                     {
                         boxTitle = run.box_title,
@@ -560,8 +578,13 @@ namespace ArInventory.Local
 
         internal static string GetQrIdentity(string value)
         {
-            List<string> candidates = ExpandQr(value);
-            return candidates.Count > 0 ? candidates[candidates.Count - 1].Trim() : string.Empty;
+            string trimmed = value?.Trim() ?? string.Empty;
+            if (System.Uri.TryCreate(trimmed, System.UriKind.Absolute, out var uri))
+            {
+                string tail = System.Uri.UnescapeDataString(uri.AbsolutePath.TrimEnd('/').Split('/').LastOrDefault() ?? string.Empty);
+                if (!string.IsNullOrWhiteSpace(tail)) return tail.Trim();
+            }
+            return trimmed;
         }
 
         /// <summary>Ищет активный шкаф по QR-коду или последнему сегменту QR-ссылки.</summary>
@@ -569,10 +592,11 @@ namespace ArInventory.Local
         {
             if (!IsReady || string.IsNullOrWhiteSpace(qrValue)) return null;
 
-            var candidates = ExpandQr(qrValue);
-            var qr = db.Table<LocalQrCode>()
-                .ToList()
-                .FirstOrDefault(item => item.is_active && candidates.Contains(item.code));
+            var batch = GetActiveInventoryBatch(SessionManager.DepartmentCode);
+            string assignedCode = ResolveAssignedQr(batch?.client_batch_id, qrValue);
+            var candidates = assignedCode == null ? ExpandQr(qrValue) : new List<string> { assignedCode };
+            var active = db.Table<LocalQrCode>().Where(item => item.is_active).ToList();
+            var qr = candidates.Select(code => active.FirstOrDefault(item => item.code == code)).FirstOrDefault(item => item != null);
             if (qr == null) return null;
 
             return db.Table<LocalCabinetProfile>()
@@ -614,7 +638,7 @@ namespace ArInventory.Local
 
         /// <summary>Сохраняет отчёт и отметки пунктов одной транзакцией, чтобы не оставить половину записи.</summary>
         public void SaveInventoryRun(InventoryRunSyncDto report, long cabinetId, long qrCodeId,
-            string cabinetTitle, IReadOnlyDictionary<long, string> itemNames)
+            string cabinetTitle, IReadOnlyDictionary<long, string> itemNames, IReadOnlyDictionary<long, int> expectedQuantities)
         {
             if (!IsReady) throw new System.InvalidOperationException("Локальная база ещё не готова.");
             var run = new LocalInventoryRun
@@ -657,20 +681,20 @@ namespace ArInventory.Local
                         checklist_item_id = result.itemId,
                         item_name_snapshot = itemNames[result.itemId],
                         status = result.status,
-                        expected_quantity = GetExpectedQuantity(result.itemId),
+                        expected_quantity = expectedQuantities[result.itemId],
                         actual_quantity = result.actualQuantity,
                         comment = result.comment ?? string.Empty
                     });
                 }
 
                 int presentCount = 0;
-                int partialCount = 0;
-                int missingCount = 0;
+                int shortageCount = 0;
+                int surplusCount = 0;
                 foreach (var result in report.items)
                 {
-                    int expected = GetExpectedQuantity(result.itemId);
-                    if (result.actualQuantity <= 0) missingCount++;
-                    else if (result.actualQuantity < expected) partialCount++;
+                    int expected = expectedQuantities[result.itemId];
+                    if (result.actualQuantity < expected) shortageCount++;
+                    else if (result.actualQuantity > expected) surplusCount++;
                     else presentCount++;
                 }
 
@@ -681,7 +705,7 @@ namespace ArInventory.Local
                     qr_code_id = qrCodeId,
                     action = "inventory",
                     action_time = System.DateTime.Parse(report.completedAt, null, System.Globalization.DateTimeStyles.RoundtripKind),
-                    comment = $"Инвентаризация «{cabinetTitle}»: есть {presentCount}, частично {partialCount}, нет {missingCount}",
+                    comment = $"Инвентаризация «{cabinetTitle}»: по учёту {presentCount}, нехватка {shortageCount}, излишек {surplusCount}",
                     synced = true
                 });
 
@@ -698,14 +722,6 @@ namespace ArInventory.Local
                     }
                 }
             });
-
-            int GetExpectedQuantity(long itemId)
-            {
-                LocalCabinetChecklistItem checklistItem = db.Table<LocalCabinetChecklistItem>()
-                    .ToList()
-                    .FirstOrDefault(item => item.id == itemId);
-                return System.Math.Max(1, checklistItem?.expected_quantity ?? 1);
-            }
 
         }
 
@@ -724,6 +740,12 @@ namespace ArInventory.Local
 
             string trimmed = value.Trim();
             result.Add(trimmed);
+            if (InventoryQr.TryParse(trimmed, out var ens, out int quantity))
+            {
+                string shortCode = ens + "#" + quantity.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                if (shortCode != trimmed) result.Add(shortCode);
+                result.Add(InventoryQr.PendingCode(ens));
+            }
             if (System.Uri.TryCreate(trimmed, System.UriKind.Absolute, out var uri))
             {
                 string tail = System.Uri.UnescapeDataString(

@@ -1,7 +1,9 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections;
 using System.Collections.Generic;
 using System.Text;
+using System.Security.Cryptography;
 using System.Threading.Tasks;
 using ArInventory.Local;
 using UnityEngine;
@@ -52,6 +54,9 @@ namespace ArInventory.Network
     [Serializable]
     public sealed class InventoryAssignedBox
     {
+        public long boxId;
+        public long itemId;
+        public int expectedQuantity;
         public bool completed;
         public long qrCodeId;
         public string qrCode;
@@ -119,12 +124,7 @@ namespace ArInventory.Network
                 {
                     saved = saved.Trim().TrimEnd('/');
 
-                    // Сохранённая настройка переживает обновление приложения. Если USB-туннель
-                    // уже отключён, loopback-адрес указывает на сам телефон, поэтому обычные
-                    // Запросы содержимого коробок переключаем на Wi-Fi. USB остаётся доступен для синхронизации.
-                    resolved = Application.platform == RuntimePlatform.Android && IsLoopback(saved)
-                        ? SyncManager.WIFI_URL
-                        : saved;
+                    resolved = saved;
                 }
                 else
                 {
@@ -155,51 +155,87 @@ namespace ArInventory.Network
             string cacheKey = $"ArInventory.DepartmentLogin.{server}.{departmentCode}";
             var payload = new DepartmentLoginPayload { departmentCode = departmentCode, password = password };
             byte[] bytes = Encoding.UTF8.GetBytes(JsonUtility.ToJson(payload));
-            using var request = new UnityWebRequest(server + "/api/auth/department", "POST");
-            request.uploadHandler = new UploadHandlerRaw(bytes);
-            request.downloadHandler = new DownloadHandlerBuffer();
-            request.SetRequestHeader("Content-Type", "application/json");
-            request.timeout = 8;
-            yield return request.SendWebRequest();
-
-            if (request.result == UnityWebRequest.Result.Success)
+            string alternative = server == SyncManager.USB_URL ? SyncManager.WIFI_URL : SyncManager.USB_URL;
+            string[] addresses = Application.platform == RuntimePlatform.Android
+                ? new[] { server, alternative } : new[] { server };
+            foreach (string address in addresses)
             {
+                using var request = new UnityWebRequest(address + "/api/auth/department", "POST");
+                request.uploadHandler = new UploadHandlerRaw(bytes);
+                request.downloadHandler = new DownloadHandlerBuffer();
+                request.SetRequestHeader("Content-Type", "application/json");
+                request.timeout = 4;
+                yield return request.SendWebRequest();
+                if (request.result == UnityWebRequest.Result.ConnectionError) continue;
+
+                if (request.result != UnityWebRequest.Result.Success)
+                {
+                    onError?.Invoke(request.responseCode == 401 ? "Неверный пароль отдела." : ReadableError(request));
+                    yield break;
+                }
+
+                SessionManager.IsOffline = false;
                 var hashTask = Task.Run(() => BCrypt.Net.BCrypt.EnhancedHashPassword(password));
                 while (!hashTask.IsCompleted) yield return null;
                 if (hashTask.Status == TaskStatus.RanToCompletion)
-                {
-                    PlayerPrefs.SetString(cacheKey, hashTask.Result);
-                    PlayerPrefs.Save();
-                }
+                    PlayerPrefs.SetString($"ArInventory.DepartmentLogin.{address}.{departmentCode}", hashTask.Result);
+                RememberBaseUrl(address);
                 onSuccess?.Invoke();
                 yield break;
             }
 
-            if (request.result != UnityWebRequest.Result.ConnectionError)
-            {
-                onError?.Invoke(request.responseCode == 401 ? "Неверный пароль отдела." : ReadableError(request));
-                yield break;
-            }
-
-            // Закомментировано для тестирования без сервера
-            /*
             string savedHash = PlayerPrefs.GetString(cacheKey, string.Empty);
-            if (string.IsNullOrEmpty(savedHash))
+            var database = LocalDatabase.GetOrCreate();
+            float deadline = Time.realtimeSinceStartup + 10f;
+            while (!database.IsReady && Time.realtimeSinceStartup < deadline)
+                yield return null;
+
+            var assignment = database.GetActiveInventoryBatch(departmentCode);
+            if (assignment == null)
             {
-                onError?.Invoke("Для первого входа в этот отдел подключитесь к серверу.");
+                onError?.Invoke("На устройстве нет активной описи отдела. Загрузите её с сервера или включите в экспорт SQLite.");
                 yield break;
             }
 
-            var verifyTask = Task.Run(() => BCrypt.Net.BCrypt.EnhancedVerify(password, savedHash));
+            string exportedHash = assignment.offline_password_hash;
+            if (string.IsNullOrEmpty(savedHash) && string.IsNullOrEmpty(exportedHash))
+            {
+                onError?.Invoke("Локальная опись найдена. Повторите экспорт SQLite с паролем отдела или войдите при подключённом сервере.");
+                yield break;
+            }
+
+            var verifyTask = Task.Run(() => string.IsNullOrEmpty(savedHash)
+                ? VerifyExportedPassword(password, exportedHash)
+                : BCrypt.Net.BCrypt.EnhancedVerify(password, savedHash));
             while (!verifyTask.IsCompleted) yield return null;
             if (verifyTask.Status == TaskStatus.RanToCompletion && verifyTask.Result)
+            {
+                SessionManager.IsOffline = true;
                 onSuccess?.Invoke();
+            }
             else
                 onError?.Invoke("Пароль для входа без сети не подошёл. Подключитесь к серверу и повторите.");
-            */
+        }
 
-            // Для тестирования: пропускаем проверку
-            onSuccess?.Invoke();
+        // Формат Identity V3: версия, PRF, число итераций и длина соли в сетевом порядке байтов.
+        private static bool VerifyExportedPassword(string password, string hash)
+        {
+            byte[] data;
+            try { data = Convert.FromBase64String(hash); }
+            catch (FormatException) { return false; }
+            if (data.Length < 45 || data[0] != 1) return false;
+            uint algorithm = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(1, 4));
+            uint iterations = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(5, 4));
+            uint saltLength = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(9, 4));
+            if (algorithm > 2 || iterations < 1 || iterations > 2000000 ||
+                saltLength < 16 || saltLength > data.Length - 29) return false;
+
+            var prf = algorithm == 2 ? HashAlgorithmName.SHA512
+                : algorithm == 1 ? HashAlgorithmName.SHA256 : HashAlgorithmName.SHA1;
+            byte[] salt = data.AsSpan(13, (int)saltLength).ToArray();
+            var expected = data.AsSpan(13 + salt.Length);
+            using var derive = new Rfc2898DeriveBytes(password, salt, (int)iterations, prf);
+            return CryptographicOperations.FixedTimeEquals(derive.GetBytes(expected.Length), expected);
         }
 
         /// <summary>Получает из API карточку МТР по тексту её QR-кода.</summary>
@@ -258,7 +294,11 @@ namespace ArInventory.Network
                 request.timeout = 10;
                 yield return request.SendWebRequest();
                 if (request.result != UnityWebRequest.Result.Success)
-                { onError?.Invoke(ReadableError(request)); yield break; }
+                {
+                    if (request.result == UnityWebRequest.Result.ConnectionError) SessionManager.IsOffline = true;
+                    onError?.Invoke(ReadableError(request));
+                    yield break;
+                }
 
                 var response = JsonUtility.FromJson<InventoryBoxResponse>(request.downloadHandler.text);
                 if (response == null || !response.success)
@@ -334,7 +374,11 @@ namespace ArInventory.Network
                 request.timeout = 45;
                 yield return request.SendWebRequest();
                 if (request.result != UnityWebRequest.Result.Success)
-                { onError?.Invoke(ReadableError(request)); yield break; }
+                {
+                    if (request.result == UnityWebRequest.Result.ConnectionError) SessionManager.IsOffline = true;
+                    onError?.Invoke(ReadableError(request));
+                    yield break;
+                }
 
                 var response = JsonUtility.FromJson<InventoryRunsSyncResult>(request.downloadHandler.text);
                 if (response == null || response.skipped > 0 || response.imported + response.duplicates != 1)
@@ -362,10 +406,5 @@ namespace ArInventory.Network
                 : $"{request.error} (API: {target}): {serverMessage}";
         }
 
-        /// <summary>Проверяет, указывает ли сохранённый адрес на это же устройство.</summary>
-        private static bool IsLoopback(string address)
-        {
-            return Uri.TryCreate(address, UriKind.Absolute, out var uri) && uri.IsLoopback;
-        }
     }
 }

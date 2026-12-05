@@ -112,14 +112,19 @@ public class InventorySyncService
         // 6. Ищем коробку по QR-коду в рамках текущей транзакции.
         // Запрос оставлен здесь, чтобы искать QR и читать профиль атомарно с сохранением результата.
         await using var boxCmd = new NpgsqlCommand(@"
-            SELECT c.id, q.id, c.title
+            SELECT c.id, q.id, c.title, q.code
             FROM materials c
             JOIN qr_codes q ON q.id = c.qr_code_id
+            LEFT JOIN inventory_batches batch ON batch.client_batch_id = @clientBatchId
+            LEFT JOIN inventory_batch_materials assigned ON assigned.inventory_batch_id = batch.id
+                AND assigned.qr_code_id = q.id
             WHERE q.code = ANY(@codes) AND q.is_active = TRUE AND c.is_active = TRUE
+            ORDER BY (assigned.qr_code_id IS NOT NULL) DESC, array_position(@codes, q.code)
             LIMIT 1", conn, transaction);
         
         var codesParam = boxCmd.Parameters.AddWithValue("codes", QrHelper.ExpandQr(run.qrCode).ToArray());
         codesParam.NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text;
+        boxCmd.Parameters.Add("clientBatchId", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)run.clientBatchId ?? DBNull.Value;
 
         await using var cabReader = await boxCmd.ExecuteReaderAsync();
         if (!await cabReader.ReadAsync())
@@ -128,7 +133,17 @@ public class InventorySyncService
         long boxId = cabReader.GetInt64(0);
         long qrCodeId = cabReader.GetInt64(1);
         string boxTitle = cabReader.GetString(2);
+        string assignedCode = cabReader.GetString(3);
         await cabReader.CloseAsync();
+
+        int? scannedQuantity = null;
+        if (ArInventory.Local.InventoryQr.NeedsScannedQuantity(assignedCode))
+        {
+            if (!ArInventory.Local.InventoryQr.TryParse(run.qrCode, out var ens, out int quantity) ||
+                !string.Equals(ArInventory.Local.InventoryQr.PendingCode(ens), assignedCode, StringComparison.Ordinal))
+                throw new ArgumentException("Для этой строки описи требуется этикетка с учётным количеством.");
+            scannedQuantity = quantity;
+        }
 
         // 8. Парсинг времени
         var startedAt = TimeHelper.ParseTime(run.startedAt, DateTimeOffset.UtcNow);
@@ -161,7 +176,8 @@ public class InventorySyncService
         var expectedQuantities = new Dictionary<long, int>();
         await using var itemCmd = new NpgsqlCommand(@"
             SELECT item.id, COALESCE(assigned.position_data->>'itemName', item.name),
-                   COALESCE((assigned.position_data->>'accountingQuantity')::INT, item.expected_quantity)
+                   CASE WHEN assigned.position_data IS NULL THEN item.expected_quantity
+                       ELSE COALESCE((assigned.position_data->>'accountingQuantity')::INT, @scannedQuantity, item.expected_quantity) END
             FROM material_items item
             LEFT JOIN inventory_batch_materials assigned ON assigned.inventory_batch_id = @batchId
                 AND assigned.qr_code_id = @qrCodeId
@@ -170,6 +186,7 @@ public class InventorySyncService
                        ELSE item.id = (assigned.position_data->>'itemId')::BIGINT END", conn, transaction);
         itemCmd.Parameters.AddWithValue("boxId", boxId);
         itemCmd.Parameters.AddWithValue("qrCodeId", qrCodeId);
+        itemCmd.Parameters.Add("scannedQuantity", NpgsqlTypes.NpgsqlDbType.Integer).Value = (object?)scannedQuantity ?? DBNull.Value;
         itemCmd.Parameters.Add("batchId", NpgsqlTypes.NpgsqlDbType.Bigint).Value = (object?)batchId ?? DBNull.Value;
 
         await using var itemReader = await itemCmd.ExecuteReaderAsync();
@@ -186,7 +203,7 @@ public class InventorySyncService
 
         long inventoryRunId = await _runRepository.CreateRunAsync(
             conn, transaction, run.clientRunId, boxId, (int)run.userId, qrCodeId,
-            startedAt.UtcDateTime, completedAt.UtcDateTime, batchId, reportNote);
+            startedAt.UtcDateTime, completedAt.UtcDateTime, batchId, reportNote, run.qrCode.Trim());
         
         if (inventoryRunId == -1) // Сработало ON CONFLICT DO NOTHING
         {
@@ -228,12 +245,10 @@ public class InventorySyncService
         }
 
         // 12. Логирование события в журнал сессий
-        int present = run.items.Count(item => item.actualQuantity is null
-            ? item.status == "present"
-            : item.actualQuantity.Value >= expectedQuantities[item.itemId]);
-        int missing = run.items.Count(item => item.actualQuantity == 0 ||
-            (item.actualQuantity is null && item.status == "missing"));
-        int partial = run.items.Count - present - missing;
+        int present = run.items.Count(item => item.actualQuantity.HasValue
+            ? item.actualQuantity.Value == expectedQuantities[item.itemId] : item.status == "present");
+        int surplus = run.items.Count(item => item.actualQuantity > expectedQuantities[item.itemId]);
+        int shortage = run.items.Count - present - surplus;
         await using var logCmd = new NpgsqlCommand(@"
             INSERT INTO inventory_sessions (legacy_user_id, department_code, qr_code_id, action, comment, action_time)
             VALUES (NULLIF(@userId, 0), @departmentCode, @qrCodeId, 'inventory', @comment, @completedAt)", conn, transaction);
@@ -241,7 +256,7 @@ public class InventorySyncService
         logCmd.Parameters.AddWithValue("userId", run.userId);
         logCmd.Parameters.Add("departmentCode", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)departmentCode ?? DBNull.Value;
         logCmd.Parameters.AddWithValue("qrCodeId", qrCodeId);
-        logCmd.Parameters.AddWithValue("comment", $"Инвентаризация «{boxTitle}»: есть {present}, частично {partial}, нет {missing}");
+        logCmd.Parameters.AddWithValue("comment", $"Инвентаризация «{boxTitle}»: по учёту {present}, нехватка {shortage}, излишек {surplus}");
         logCmd.Parameters.AddWithValue("completedAt", completedAt.UtcDateTime);
         await logCmd.ExecuteNonQueryAsync();
 

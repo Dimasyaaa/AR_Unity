@@ -73,6 +73,9 @@ public class AdminChecklistItemDto
 /// <summary>Назначенная пользователю коробка, возвращаемая мобильному приложению.</summary>
 public sealed class AssignedBoxDto
 {
+    public long boxId { get; set; }
+    public long itemId { get; set; }
+    public int expectedQuantity { get; set; }
     public bool completed { get; set; }
     public long qrCodeId { get; set; }
     public string qrCode { get; set; } = string.Empty;

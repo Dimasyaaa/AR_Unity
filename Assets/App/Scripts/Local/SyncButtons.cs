@@ -56,6 +56,16 @@ public class SyncButtons : MonoBehaviour
         {
             SetStatus(msg);
             Debug.Log("[Sync] " + msg);
+            if (SessionManager.IsOffline && SessionManager.IsLoggedIn)
+            {
+                string departmentCode = SessionManager.DepartmentCode;
+                InventoryApiClient.GetAssignmentOverview(this, departmentCode, overview =>
+                {
+                    if (SessionManager.DepartmentCode != departmentCode) return;
+                    LocalDatabase.Instance?.SaveAssignedInventoryBatch(departmentCode, overview.activeAssignment);
+                    SessionManager.IsOffline = false;
+                }, null);
+            }
         });
     }
 
